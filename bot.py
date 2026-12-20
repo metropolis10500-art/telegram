@@ -1,10 +1,10 @@
 # ============================================================
-# 💜 ДАРИМВМЕСТЕ 4.0
-# Telegram Bot | aiogram 3 | SQLite | Pillow | YooMoney
+# 💜 ДАРИМВМЕСТЕ 4.1
+# Python 3.11+ | aiogram 3 | SQLite
+# Без psutil и python-dotenv
 # ============================================================
 
 import asyncio
-import calendar
 import html
 import json
 import logging
@@ -17,28 +17,20 @@ import shutil
 import sqlite3
 import time
 
-from datetime import datetime, timedelta
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import urlencode
-from zoneinfo import ZoneInfo
 
 import aiohttp
-import psutil
-
-from dotenv import load_dotenv
-from PIL import Image, ImageDraw
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import (
-    TelegramAPIError,
-    TelegramBadRequest,
-    TelegramForbiddenError,
-    TelegramRetryAfter,
-)
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
+
 from aiogram.types import (
     Message,
     CallbackQuery,
@@ -50,68 +42,136 @@ from aiogram.types import (
 
 
 # ============================================================
-# 1. НАСТРОЙКИ
+# 1. НЕОБЯЗАТЕЛЬНАЯ ГРАФИКА
+# ============================================================
+
+try:
+    from PIL import Image, ImageDraw
+    PIL_AVAILABLE = True
+except (ImportError, OSError):
+    PIL_AVAILABLE = False
+
+
+# ============================================================
+# 2. ЧТЕНИЕ НАСТРОЕК
 # ============================================================
 
 BASE = Path(__file__).resolve().parent
 
-load_dotenv(BASE / ".env")
+
+def load_env():
+
+    path = BASE / ".env"
+
+    if not path.exists():
+        return
+
+    for line in path.read_text(
+        encoding="utf-8-sig"
+    ).splitlines():
+
+        line = line.strip()
+
+        if not line or line.startswith("#"):
+            continue
+
+        if "=" not in line:
+            continue
+
+        key, value = line.split("=", 1)
+
+        key = key.strip()
+        value = value.strip()
+
+        if (
+            len(value) >= 2
+            and value[0] == value[-1]
+            and value[0] in ("'", '"')
+        ):
+            value = value[1:-1]
+
+        if key:
+            os.environ.setdefault(key, value)
 
 
-def env_bool(name, default=False):
+load_env()
+
+
+def env_bool(key, default=False):
+
     return os.getenv(
-        name, str(default)
-    ).strip().lower() in {
-        "true", "1", "yes", "on"
-    }
+        key, str(default)
+    ).lower().strip() in (
+        "true", "yes", "1", "on"
+    )
 
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+def env_int(key, default):
 
-SUPPORT = os.getenv(
-    "SUPPORT_USERNAME", ""
-).strip().lstrip("@")
+    try:
+        return int(os.getenv(key, str(default)))
+    except ValueError:
+        return default
+
+
+BOT_TOKEN = os.getenv(
+    "BOT_TOKEN", ""
+).strip()
+
+OWNER_ID = env_int("OWNER_ID", 0)
 
 BOT_NAME = os.getenv(
     "BOT_NAME", "ДаримВместе"
 ).strip()
 
+SUPPORT = os.getenv(
+    "SUPPORT_USERNAME", ""
+).strip().lstrip("@")
+
 DB_PATH = BASE / os.getenv(
     "DB_PATH", "darim_v4.db"
 )
 
-TZ = ZoneInfo(
-    os.getenv("TIMEZONE", "Europe/Moscow")
+YM_ENABLED = env_bool(
+    "YOOMONEY_ENABLED", False
 )
 
-YM_ENABLED = env_bool("YOOMONEY_ENABLED")
-YM_WALLET = os.getenv("YOOMONEY_WALLET", "").strip()
-YM_TOKEN = os.getenv("YOOMONEY_TOKEN", "").strip()
+YM_WALLET = os.getenv(
+    "YOOMONEY_WALLET", ""
+).strip()
+
+YM_TOKEN = os.getenv(
+    "YOOMONEY_TOKEN", ""
+).strip()
 
 YM_INTERVAL = max(
-    60, int(os.getenv("YOOMONEY_INTERVAL", "120"))
+    60, env_int("YOOMONEY_INTERVAL", 120)
 )
 
-REPORT_HOUR = int(
-    os.getenv("DAILY_REPORT_HOUR", "21")
-)
-
-BACKUP_HOUR = int(
-    os.getenv("BACKUP_HOUR", "4")
-)
-
-BACKUP_KEEP = max(
-    1, int(os.getenv("BACKUP_KEEP_DAYS", "3"))
-)
-
-STICKERS_ENABLED = env_bool(
+STICKERS = env_bool(
     "STICKERS_ENABLED", True
 )
 
-ANIMATIONS_ENABLED = env_bool(
+ANIMATIONS = env_bool(
     "ANIMATIONS_ENABLED", True
 )
+
+REPORT_HOUR = min(
+    23, max(0, env_int("DAILY_REPORT_HOUR", 21))
+)
+
+BACKUP_HOUR = min(
+    23, max(0, env_int("BACKUP_HOUR", 4))
+)
+
+BACKUP_KEEP = max(
+    1, env_int("BACKUP_KEEP_DAYS", 3)
+)
+
+# Московское время UTC+3.
+# Дополнительная библиотека tzdata не нужна.
+
+TZ = timezone(timedelta(hours=3))
 
 ASSETS = BASE / "assets"
 BACKUPS = BASE / "backups"
@@ -121,23 +181,24 @@ BACKUPS.mkdir(parents=True, exist_ok=True)
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 if not BOT_TOKEN or ":" not in BOT_TOKEN:
-    raise RuntimeError("Заполни BOT_TOKEN в .env")
+
+    raise SystemExit(
+        "ОШИБКА: заполни BOT_TOKEN в файле .env"
+    )
 
 if OWNER_ID <= 0:
-    raise RuntimeError("Заполни OWNER_ID в .env")
 
-if not 0 <= REPORT_HOUR <= 23:
-    raise RuntimeError("Некорректный DAILY_REPORT_HOUR")
+    raise SystemExit(
+        "ОШИБКА: заполни OWNER_ID в файле .env"
+    )
 
-if not 0 <= BACKUP_HOUR <= 23:
-    raise RuntimeError("Некорректный BACKUP_HOUR")
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
 
-log = logging.getLogger("darim")
+log = logging.getLogger("DarimVmeste")
 
 bot = Bot(
     token=BOT_TOKEN,
@@ -148,17 +209,16 @@ bot = Bot(
 
 dp = Dispatcher()
 
-BOT_USERNAME = ""
+USERNAME = ""
+STARTED = int(time.time())
 
-STARTED_AT = int(time.time())
+YM_STATUS = "Ожидание проверки"
 
-YM_STATUS = "Не подключён"
-
-callback_times = {}
+LAST_CLICK = {}
 
 
 # ============================================================
-# 2. БАЗА ДАННЫХ SQLITE
+# 3. SQLITE
 # ============================================================
 
 db = sqlite3.connect(
@@ -170,6 +230,7 @@ db = sqlite3.connect(
 db.row_factory = sqlite3.Row
 
 db.executescript("""
+
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
@@ -286,23 +347,21 @@ ON users(seen);
 CREATE INDEX IF NOT EXISTS idx_users_ref
 ON users(referrer,activated);
 
-CREATE INDEX IF NOT EXISTS idx_wishes_receiver
-ON wishes(receiver,created);
+CREATE INDEX IF NOT EXISTS idx_quiz_owner
+ON quizzes(owner,created);
+
+CREATE INDEX IF NOT EXISTS idx_birthday_date
+ON birthdays(month,day);
 
 CREATE INDEX IF NOT EXISTS idx_wishes_sender
 ON wishes(sender,created);
 
-CREATE INDEX IF NOT EXISTS idx_quizzes_owner
-ON quizzes(owner,created);
+CREATE INDEX IF NOT EXISTS idx_wishes_receiver
+ON wishes(receiver,created);
 
-CREATE INDEX IF NOT EXISTS idx_results_uid
-ON results(uid,created);
-
-CREATE INDEX IF NOT EXISTS idx_wishlist_owner
+CREATE INDEX IF NOT EXISTS idx_list_owner
 ON wishlist(owner);
 
-CREATE INDEX IF NOT EXISTS idx_birthdays
-ON birthdays(month,day);
 """)
 
 
@@ -319,10 +378,27 @@ def rows(query, args=()):
 
 
 def val(query, args=(), default=0):
-    item = row(query, args)
-    if item is None or item[0] is None:
+
+    result = row(query, args)
+
+    if result is None or result[0] is None:
         return default
-    return item[0]
+
+    return result[0]
+
+
+@contextmanager
+def transaction():
+
+    sql("BEGIN IMMEDIATE")
+
+    try:
+        yield
+        sql("COMMIT")
+
+    except BaseException:
+        sql("ROLLBACK")
+        raise
 
 
 def ts():
@@ -338,6 +414,7 @@ def today():
 
 
 def day_start():
+
     return int(
         now().replace(
             hour=0,
@@ -352,11 +429,12 @@ def esc(value):
     return html.escape(str(value))
 
 
-def token():
+def new_token():
     return secrets.token_urlsafe(15)
 
 
-def get_user(uid):
+def user(uid):
+
     return row(
         "SELECT * FROM users WHERE id=?",
         (uid,),
@@ -364,6 +442,7 @@ def get_user(uid):
 
 
 def setting(key, default=""):
+
     return val(
         "SELECT value FROM settings WHERE key=?",
         (key,),
@@ -371,7 +450,8 @@ def setting(key, default=""):
     )
 
 
-def save_setting(key, value):
+def save(key, value):
+
     sql(
         """INSERT INTO settings(key,value)
            VALUES(?,?)
@@ -382,6 +462,7 @@ def save_setting(key, value):
 
 
 def set_state(uid, state, data=None):
+
     sql(
         """INSERT OR REPLACE INTO states
            (uid,state,data,updated)
@@ -395,41 +476,68 @@ def set_state(uid, state, data=None):
     )
 
 
-def get_state(uid):
-    state = row(
-        "SELECT * FROM states WHERE uid=?",
-        (uid,),
-    )
-
-    if not state:
-        return None, {}
-
-    if state["updated"] < ts() - 86400:
-        clear_state(uid)
-        return None, {}
-
-    return state["state"], json.loads(state["data"])
-
-
 def clear_state(uid):
+
     sql(
         "DELETE FROM states WHERE uid=?",
         (uid,),
     )
 
 
-def is_premium(uid):
+def get_state(uid):
+
+    result = row(
+        "SELECT * FROM states WHERE uid=?",
+        (uid,),
+    )
+
+    if not result:
+        return None, {}
+
+    if result["updated"] < ts() - 86400:
+
+        clear_state(uid)
+
+        return None, {}
+
+    return result["state"], json.loads(result["data"])
+
+
+def premium(uid):
+
     return val(
         "SELECT premium_until FROM users WHERE id=?",
         (uid,),
     ) > ts()
 
 
-def grant_premium(uid, days, source):
-    if not get_user(uid):
-        return False
+def reward(uid, code, amount):
+
+    result = sql(
+        """INSERT OR IGNORE INTO rewards
+           (uid,code,created)
+           VALUES(?,?,?)""",
+        (uid, code, ts()),
+    )
+
+    if result.rowcount:
+
+        sql(
+            "UPDATE users SET xp=xp+? WHERE id=?",
+            (amount, uid),
+        )
+
+        return True
+
+    return False
+
+
+def give_premium(uid, days, source):
 
     if not 1 <= days <= 365:
+        return False
+
+    if not user(uid):
         return False
 
     sql(
@@ -449,76 +557,56 @@ def grant_premium(uid, days, source):
     return True
 
 
-def reward(uid, code, xp):
-    result = sql(
-        """INSERT OR IGNORE INTO rewards
-           (uid,code,created)
-           VALUES(?,?,?)""",
-        (uid, code, ts()),
-    )
-
-    if result.rowcount:
-        sql(
-            "UPDATE users SET xp=xp+? WHERE id=?",
-            (xp, uid),
-        )
-        return True
-
-    return False
-
-
 # ============================================================
-# 3. АВТОМАТИЧЕСКАЯ ГЕНЕРАЦИЯ СТИКЕРОВ
+# 4. ОРИГИНАЛЬНЫЕ СТИКЕРЫ ДАРИКА
 # ============================================================
 
 MOODS = (
     "welcome",
     "happy",
     "love",
-    "sad",
     "premium",
-    "birthday",
-    "letter",
+    "sad",
     "winner",
-    "sleep",
+    "letter",
+    "birthday",
     "cool",
-)
-
-GIF_TYPES = (
-    "confetti",
-    "hearts",
-    "sparkles",
+    "sleep",
 )
 
 
-def draw_heart(draw, x, y, size, color):
+def heart(draw, x, y, size, color):
+
     s = size
 
     draw.ellipse(
-        (x - s, y - s, x, y),
+        (x-s, y-s, x, y),
         fill=color,
     )
 
     draw.ellipse(
-        (x, y - s, x + s, y),
+        (x, y-s, x+s, y),
         fill=color,
     )
 
     draw.polygon(
         [
-            (x - s, y - s // 2),
-            (x + s, y - s // 2),
-            (x, y + s),
+            (x-s, y-s//2),
+            (x+s, y-s//2),
+            (x, y+s),
         ],
         fill=color,
     )
 
 
-def draw_star(draw, x, y, radius, color):
+def star(draw, x, y, radius, color):
+
     points = []
 
     for i in range(10):
+
         angle = math.pi * i / 5 - math.pi / 2
+
         r = radius if i % 2 == 0 else radius * 0.45
 
         points.append(
@@ -531,7 +619,8 @@ def draw_star(draw, x, y, radius, color):
     draw.polygon(points, fill=color)
 
 
-def make_darik(mood):
+def darik(mood):
+
     image = Image.new(
         "RGBA",
         (512, 512),
@@ -540,366 +629,355 @@ def make_darik(mood):
 
     d = ImageDraw.Draw(image)
 
-    dark = "#34145E"
-    purple = "#9051F4"
-    light = "#B084FF"
-    gold = "#FFD447"
-    pink = "#FF72AA"
-    white = "#FFFFFF"
+    purple = "#9654F5"
+    dark = "#35155E"
+    gold = "#FFD74B"
+    pink = "#FF79AB"
 
-    # Тень
     d.ellipse(
-        (105, 435, 410, 474),
-        fill=(55, 20, 95, 55),
+        (95, 430, 420, 475),
+        fill=(45, 15, 75, 55),
     )
 
-    # Ножки
-    for x in (170, 310):
+    # Ножки.
+
+    for x in (170, 320):
+
         d.rounded_rectangle(
-            (x - 25, 395, x + 35, 454),
+            (x-25, 390, x+32, 453),
             radius=24,
             fill=purple,
             outline=dark,
             width=7,
         )
 
-    # Левая ручка
+    # Ручки.
+
     d.line(
-        [(125, 315), (70, 280), (50, 225)],
+        [(130, 310), (75, 275), (50, 220)],
         fill=dark,
         width=22,
     )
 
-    d.ellipse(
-        (23, 192, 85, 254),
-        fill=white,
-        outline=dark,
-        width=7,
-    )
-
-    # Правая ручка
     d.line(
-        [(390, 315), (440, 287), (458, 247)],
+        [(380, 310), (440, 280), (460, 235)],
         fill=dark,
         width=22,
     )
 
-    d.ellipse(
-        (430, 215, 492, 277),
-        fill=white,
-        outline=dark,
-        width=7,
-    )
+    for x, y in ((50, 220), (460, 235)):
 
-    # Коробка
+        d.ellipse(
+            (x-29, y-29, x+29, y+29),
+            fill="white",
+            outline=dark,
+            width=7,
+        )
+
+    # Основная коробка.
+
     d.rounded_rectangle(
-        (100, 170, 412, 430),
-        radius=47,
+        (100, 165, 412, 430),
+        radius=45,
         fill=purple,
         outline=dark,
         width=9,
     )
 
     d.rounded_rectangle(
-        (117, 188, 390, 261),
-        radius=23,
-        fill=light,
+        (115, 187, 390, 250),
+        radius=20,
+        fill="#BC93FF",
     )
 
-    # Ленточка
     d.rectangle(
-        (229, 178, 283, 424),
+        (232, 175, 280, 424),
         fill=gold,
     )
 
-    # Крышка
+    # Крышка.
+
     d.rounded_rectangle(
-        (76, 135, 436, 227),
-        radius=32,
-        fill="#A56EFF",
+        (75, 135, 437, 225),
+        radius=30,
+        fill="#AB72FF",
         outline=dark,
         width=9,
     )
 
     d.rectangle(
-        (229, 141, 283, 220),
+        (232, 140, 280, 220),
         fill=gold,
     )
 
-    # Бантик
-    d.ellipse(
-        (129, 58, 266, 161),
-        fill=gold,
-        outline=dark,
-        width=8,
-    )
+    # Бантик.
+
+    for box in (
+        (125, 58, 265, 155),
+        (247, 58, 387, 155),
+    ):
+
+        d.ellipse(
+            box,
+            fill=gold,
+            outline=dark,
+            width=8,
+        )
 
     d.ellipse(
-        (246, 58, 383, 161),
-        fill=gold,
-        outline=dark,
-        width=8,
-    )
-
-    d.ellipse(
-        (213, 88, 299, 165),
-        fill="#FFAF30",
+        (215, 87, 297, 165),
+        fill="#FFAF31",
         outline=dark,
         width=7,
     )
 
-    # Щёчки
-    d.ellipse(
-        (132, 315, 184, 341),
-        fill=pink,
-    )
+    # Глазки.
 
-    d.ellipse(
-        (328, 315, 380, 341),
-        fill=pink,
-    )
+    for x in (190, 322):
 
-    # Глаза
-    if mood == "love":
+        if mood == "love":
 
-        for x in (190, 322):
-            draw_heart(
-                d, x, 282, 30, "#FF326D"
+            heart(
+                d, x, 285, 30, "#FF286B"
             )
 
-    elif mood == "sleep":
+        elif mood == "sleep":
 
-        for x in (190, 322):
             d.arc(
-                (x - 28, 268, x + 28, 301),
+                (x-25, 265, x+25, 300),
                 0, 180,
                 fill=dark,
                 width=8,
             )
 
-    elif mood == "cool":
+        elif mood == "cool":
 
-        for x in (190, 322):
             d.rounded_rectangle(
-                (x - 46, 254, x + 46, 307),
+                (x-44, 252, x+44, 306),
                 radius=15,
-                fill="#261D42",
+                fill="#281D44",
             )
 
-        d.line(
-            (230, 270, 282, 270),
-            fill=dark,
-            width=12,
-        )
+        else:
 
-    else:
-
-        for x in (190, 322):
             d.ellipse(
-                (x - 23, 252, x + 23, 309),
+                (x-23, 250, x+23, 309),
                 fill=dark,
             )
 
             d.ellipse(
-                (x - 14, 259, x, 274),
-                fill=white,
+                (x-13, 257, x+2, 273),
+                fill="white",
             )
 
-    # Рот
+    if mood == "cool":
+
+        d.line(
+            (230, 270, 282, 270),
+            fill=dark,
+            width=10,
+        )
+
+    # Щёчки.
+
+    for x in (155, 357):
+
+        d.ellipse(
+            (x-25, 315, x+25, 340),
+            fill=pink,
+        )
+
+    # Улыбка.
+
     if mood == "sad":
 
         d.arc(
-            (218, 335, 294, 387),
+            (215, 340, 297, 385),
             180, 360,
             fill=dark,
             width=9,
         )
 
         d.ellipse(
-            (343, 295, 365, 330),
-            fill="#6CD4FF",
+            (341, 290, 358, 322),
+            fill="#66D5FF",
         )
 
     elif mood == "happy":
 
         d.ellipse(
-            (216, 323, 296, 388),
+            (215, 320, 297, 385),
             fill=dark,
         )
 
         d.ellipse(
-            (230, 356, 282, 383),
+            (230, 352, 282, 380),
             fill=pink,
         )
 
     else:
 
         d.arc(
-            (215, 314, 297, 369),
+            (215, 310, 297, 368),
             5, 175,
             fill=dark,
             width=9,
         )
 
-    # Дополнительные украшения
     if mood in ("premium", "winner"):
 
         d.polygon(
             [
-                (151, 99),
+                (145, 100),
                 (132, 20),
-                (211, 61),
-                (256, 10),
-                (302, 61),
+                (210, 60),
+                (256, 8),
+                (302, 60),
                 (380, 20),
-                (361, 99),
+                (367, 100),
             ],
-            fill="#FFE361",
+            fill="#FFE563",
             outline=dark,
+            width=5,
         )
 
         d.ellipse(
-            (238, 46, 274, 82),
-            fill="#FF588C",
+            (238, 45, 274, 81),
+            fill="#FF5791",
         )
 
-    elif mood == "letter":
+    if mood == "letter":
 
         d.rounded_rectangle(
-            (298, 339, 470, 449),
-            radius=14,
-            fill=white,
+            (300, 342, 472, 450),
+            radius=15,
+            fill="white",
             outline=dark,
             width=6,
         )
 
         d.line(
-            [(302, 347), (384, 401), (466, 347)],
+            [(304, 350), (386, 404), (468, 350)],
             fill=purple,
-            width=6,
+            width=7,
         )
 
-        draw_heart(
-            d, 384, 397, 20, "#FF3977"
+        heart(
+            d, 386, 397, 20, "#FF3977"
         )
 
-    elif mood == "birthday":
+    if mood == "birthday":
 
         d.polygon(
-            [(165, 101), (250, 8), (341, 101)],
-            fill="#65D5FF",
+            [(165, 105), (256, 8), (347, 105)],
+            fill="#5FD7FF",
             outline=dark,
+            width=5,
         )
 
         d.ellipse(
-            (232, 0, 268, 33),
-            fill="#FF629D",
-        )
-
-    if mood in ("happy", "welcome", "winner"):
-
-        draw_star(
-            d, 65, 112, 32, gold
-        )
-
-        draw_star(
-            d, 451, 105, 30, gold
+            (238, 1, 274, 35),
+            fill=pink,
         )
 
     if mood == "love":
 
-        draw_heart(
-            d, 61, 108, 27, "#FF5C93"
-        )
+        heart(d, 60, 110, 28, "#FF5D92")
+        heart(d, 452, 100, 28, "#FF5D92")
 
-        draw_heart(
-            d, 451, 98, 28, "#FF5C93"
-        )
+    elif mood != "sad":
+
+        star(d, 60, 110, 28, gold)
+        star(d, 452, 105, 28, gold)
 
     return image
 
 
-def make_animation(kind):
+def generate_gif(name):
+
     frames = []
 
-    generator = random.Random(42)
+    rng = random.Random(42)
+
+    colors = [
+        "#FFD447",
+        "#FF6098",
+        "#A978FF",
+        "#56D9F3",
+        "#74E4B3",
+    ]
 
     particles = [
         (
-            generator.randrange(12, 308),
-            generator.randrange(320),
-            generator.randrange(7, 16),
-            generator.choice(
-                [
-                    "#FFD447",
-                    "#FF6098",
-                    "#A978FF",
-                    "#56D9F3",
-                    "#74E4B3",
-                ]
-            ),
+            rng.randrange(12, 308),
+            rng.randrange(320),
+            rng.randrange(6, 14),
+            rng.choice(colors),
         )
-        for _ in range(26)
+        for _ in range(22)
     ]
 
     mood = {
         "confetti": "happy",
         "hearts": "love",
         "sparkles": "premium",
-    }[kind]
+    }[name]
 
-    character = make_darik(mood).resize(
-        (224, 224),
+    character = darik(mood).resize(
+        (220, 220),
         Image.Resampling.LANCZOS,
     )
 
-    for frame in range(20):
+    for frame in range(16):
 
         image = Image.new(
             "RGBA",
             (320, 320),
-            "#F5EDFF",
+            "#F4EBFF",
         )
 
-        d = ImageDraw.Draw(image)
-
         shift = int(
-            math.sin(frame * math.pi / 10) * 9
+            math.sin(frame * math.pi / 8) * 10
         )
 
         image.alpha_composite(
             character,
-            (48, 50 + shift),
+            (50, 50 + shift),
         )
+
+        d = ImageDraw.Draw(image)
 
         for x, y, size, color in particles:
 
-            if kind == "hearts":
+            if name == "hearts":
 
-                pos = (y - frame * 16) % 320
+                position = (y - frame * 20) % 320
 
-                draw_heart(
-                    d, x, pos, size, color
+                heart(
+                    d, x, position, size, color
                 )
 
-            elif kind == "sparkles":
+            elif name == "sparkles":
 
-                scale = 0.6 + 0.4 * math.sin(
-                    frame * math.pi / 5 + y
+                radius = max(
+                    3,
+                    int(size * (
+                        0.7 + 0.3 * math.sin(
+                            frame * math.pi / 4 + y
+                        )
+                    )),
                 )
 
-                draw_star(
-                    d, x, y,
-                    max(3, int(size * scale)),
-                    color,
+                star(
+                    d, x, y, radius, color
                 )
 
             else:
 
-                pos = (y + frame * 16) % 320
+                position = (y + frame * 20) % 320
 
                 d.rounded_rectangle(
-                    (x, pos, x + 7, pos + 13),
+                    (x, position, x+7, position+13),
                     radius=3,
                     fill=color,
                 )
@@ -912,59 +990,85 @@ def make_animation(kind):
             )
         )
 
-    path = ASSETS / f"{kind}.gif"
-
     frames[0].save(
-        path,
+        ASSETS / f"{name}.gif",
         save_all=True,
         append_images=frames[1:],
-        duration=85,
+        duration=90,
         loop=0,
         optimize=True,
     )
 
 
-def generate_assets():
+def generate_graphics():
 
-    log.info("Создание графики ДаримВместе")
+    if not PIL_AVAILABLE:
 
-    if STICKERS_ENABLED:
+        log.warning(
+            "Pillow отсутствует. Режим без графики."
+        )
+
+        return
+
+    if STICKERS:
 
         for mood in MOODS:
 
-            path = ASSETS / f"{mood}.webp"
+            file = ASSETS / f"{mood}.webp"
 
-            if path.exists() and path.stat().st_size:
+            if file.exists() and file.stat().st_size:
                 continue
 
-            image = make_darik(mood)
+            try:
 
-            image.save(
-                path,
-                "WEBP",
-                quality=92,
-                method=6,
-            )
+                darik(mood).save(
+                    file,
+                    format="WEBP",
+                    quality=92,
+                )
 
-    if ANIMATIONS_ENABLED:
+            except Exception as error:
 
-        for kind in GIF_TYPES:
+                log.warning(
+                    "Не создан стикер %s: %s",
+                    mood,
+                    type(error).__name__,
+                )
 
-            path = ASSETS / f"{kind}.gif"
+    if ANIMATIONS:
 
-            if path.exists() and path.stat().st_size:
+        for name in (
+            "confetti",
+            "hearts",
+            "sparkles",
+        ):
+
+            file = ASSETS / f"{name}.gif"
+
+            if file.exists() and file.stat().st_size:
                 continue
 
-            make_animation(kind)
+            try:
 
-    log.info("Графика готова")
+                generate_gif(name)
+
+            except Exception as error:
+
+                log.warning(
+                    "Не создана анимация %s: %s",
+                    name,
+                    type(error).__name__,
+                )
+
+    log.info("Подготовка графики завершена")
 
 
 # ============================================================
-# 4. КНОПКИ И ОТПРАВКА СООБЩЕНИЙ
+# 5. TELEGRAM И КНОПКИ
 # ============================================================
 
 def btn(text, data):
+
     return InlineKeyboardButton(
         text=text,
         callback_data=data,
@@ -972,60 +1076,62 @@ def btn(text, data):
 
 
 def url_btn(text, url):
+
     return InlineKeyboardButton(
         text=text,
         url=url,
     )
 
 
-def kb(*items):
+def kb(*buttons):
+
     return InlineKeyboardMarkup(
-        inline_keyboard=list(items)
+        inline_keyboard=list(buttons)
     )
 
 
 def home():
+
     return kb(
         [btn("🏠 Главное меню", "home")]
     )
 
 
 def cancel():
+
     return kb(
         [btn("❌ Отменить", "home")]
     )
 
 
 def deep(payload):
-    return f"https://t.me/{BOT_USERNAME}?start={payload}"
 
-
-def share_button(text, url):
-    params = urlencode(
-        {
-            "url": url,
-            "text": text,
-        }
+    return (
+        f"https://t.me/{USERNAME}?start={payload}"
     )
+
+
+def share(text, link):
 
     return url_btn(
         "📤 Поделиться с друзьями",
-        "https://t.me/share/url?" + params,
+        "https://t.me/share/url?" + urlencode(
+            {"url": link, "text": text}
+        ),
     )
 
 
 async def notify(uid, text, markup=None, force=False):
 
-    user = get_user(uid)
+    person = user(uid)
 
-    if user and user["blocked"] and uid != OWNER_ID:
+    if person and person["blocked"]:
         return False
 
     if (
-        user
-        and not user["notifications"]
+        person
+        and not person["notifications"]
         and not force
-        and uid != OWNER_ID
     ):
         return False
 
@@ -1039,62 +1145,46 @@ async def notify(uid, text, markup=None, force=False):
 
         return True
 
-    except TelegramRetryAfter as error:
-
-        await asyncio.sleep(
-            min(error.retry_after + 1, 60)
-        )
-
-        return False
-
-    except TelegramForbiddenError:
-        return False
-
     except TelegramAPIError:
+
         return False
 
 
 async def media(uid, name, animation=False):
 
-    user = get_user(uid)
+    person = user(uid)
 
-    if not user:
+    if not person:
         return
 
     if animation:
 
-        if not ANIMATIONS_ENABLED:
-            return
-
-        if not user["animations"]:
+        if not ANIMATIONS or not person["animations"]:
             return
 
         suffix = "gif"
 
     else:
 
-        if not STICKERS_ENABLED:
-            return
-
-        if not user["stickers"]:
+        if not STICKERS or not person["stickers"]:
             return
 
         suffix = "webp"
 
-    path = ASSETS / f"{name}.{suffix}"
+    file = ASSETS / f"{name}.{suffix}"
 
-    if not path.exists():
+    if not file.exists():
         return
 
-    key = f"media:{BOT_USERNAME}:{name}:{suffix}"
+    cache_key = f"media41:{USERNAME}:{name}:{suffix}"
 
-    cached = setting(key)
+    cached = setting(cache_key)
 
-    for attempt in range(2):
-
-        source = cached if cached else FSInputFile(path)
+    for _ in range(2):
 
         try:
+
+            source = cached or FSInputFile(file)
 
             if animation:
 
@@ -1104,8 +1194,9 @@ async def media(uid, name, animation=False):
                 )
 
                 if sent.animation:
-                    save_setting(
-                        key,
+
+                    save(
+                        cache_key,
                         sent.animation.file_id,
                     )
 
@@ -1117,29 +1208,24 @@ async def media(uid, name, animation=False):
                 )
 
                 if sent.sticker:
-                    save_setting(
-                        key,
+
+                    save(
+                        cache_key,
                         sent.sticker.file_id,
                     )
 
             return
 
-        except TelegramBadRequest:
+        except TelegramAPIError:
 
             if cached:
+
                 cached = ""
-                save_setting(key, "")
-                continue
+                save(cache_key, "")
 
-            log.warning(
-                "Telegram не принял файл %s",
-                name,
-            )
+            else:
 
-            return
-
-        except TelegramAPIError:
-            return
+                return
 
 
 async def screen(event, text, markup=None):
@@ -1148,55 +1234,34 @@ async def screen(event, text, markup=None):
 
         try:
 
-            if event.message:
+            await event.message.edit_text(
+                text,
+                reply_markup=markup,
+            )
 
-                await event.message.edit_text(
-                    text,
-                    reply_markup=markup,
-                )
+            return
 
-                return
-
-        except TelegramBadRequest as error:
+        except TelegramAPIError as error:
 
             if "message is not modified" in str(error):
                 return
 
-        except TelegramAPIError:
-            return
-
-        await bot.send_message(
-            event.from_user.id,
-            text,
-            reply_markup=markup,
-        )
-
-    else:
-
-        await event.answer(
-            text,
-            reply_markup=markup,
-        )
+    await bot.send_message(
+        event.from_user.id,
+        text,
+        reply_markup=markup,
+    )
 
 
 # ============================================================
-# 5. РЕГИСТРАЦИЯ И РЕФЕРАЛЫ
+# 6. РЕГИСТРАЦИЯ
 # ============================================================
-
-REF_BONUSES = {
-    3: 1,
-    10: 3,
-    25: 7,
-    50: 14,
-    100: 30,
-}
-
 
 def register(person, referrer=None):
 
     uid = person.id
 
-    existing = get_user(uid)
+    existing = user(uid)
 
     if existing:
 
@@ -1219,7 +1284,7 @@ def register(person, referrer=None):
     if referrer == uid:
         referrer = None
 
-    if referrer and not get_user(referrer):
+    if referrer and not user(referrer):
         referrer = None
 
     sql(
@@ -1230,7 +1295,7 @@ def register(person, referrer=None):
             uid,
             person.full_name[:100],
             person.username,
-            token(),
+            new_token(),
             referrer,
             ts(),
             ts(),
@@ -1240,93 +1305,79 @@ def register(person, referrer=None):
     return True
 
 
+REF_REWARDS = {
+    3: 1,
+    10: 3,
+    25: 7,
+    50: 14,
+    100: 30,
+}
+
+
 async def activate(uid):
 
-    user = get_user(uid)
+    person = user(uid)
 
-    if not user or user["activated"]:
+    if not person or person["activated"]:
         return
 
-    referrer = user["referrer"]
+    ref = person["referrer"]
 
-    bonuses = []
+    days_received = 0
 
-    sql("BEGIN IMMEDIATE")
+    with transaction():
 
-    try:
-
-        changed = sql(
-            """UPDATE users
-               SET activated=1
-               WHERE id=? AND activated=0""",
+        sql(
+            "UPDATE users SET activated=1 WHERE id=?",
             (uid,),
         )
 
-        if not changed.rowcount:
-            sql("COMMIT")
-            return
-
         reward(uid, "activation", 20)
 
-        if referrer:
+        if ref:
 
-            reward(
-                referrer,
-                f"friend:{uid}",
-                50,
-            )
+            reward(ref, f"friend:{uid}", 50)
 
             count = val(
                 """SELECT COUNT(*) FROM users
                    WHERE referrer=? AND activated=1""",
-                (referrer,),
+                (ref,),
             )
 
-            for threshold, days in REF_BONUSES.items():
+            for required, days in REF_REWARDS.items():
 
-                if count >= threshold:
+                if count >= required:
 
                     if reward(
-                        referrer,
-                        f"refbonus:{threshold}",
+                        ref,
+                        f"refbonus:{required}",
                         0,
                     ):
 
-                        grant_premium(
-                            referrer,
-                            days,
-                            "referral",
+                        give_premium(
+                            ref, days, "referral"
                         )
 
-                        bonuses.append(days)
+                        days_received += days
 
-        sql("COMMIT")
-
-    except Exception:
-        sql("ROLLBACK")
-        raise
-
-    if referrer:
+    if ref:
 
         text = (
             "🎉 <b>Новый активный друг!</b>\n\n"
-            "По твоей ссылке зарегистрировался "
-            "и выполнил игровое действие новый пользователь.\n\n"
-            "⭐ Начислено: <b>50 XP</b>"
+            "⭐ Тебе начислено 50 XP."
         )
 
-        if bonuses:
+        if days_received:
 
             text += (
-                "\n\n💎 Бонусный Premium: "
-                f"<b>+{sum(bonuses)} дн.</b>"
+                f"\n💎 Premium: +{days_received} дн."
             )
 
-        await notify(referrer, text, home())
+        await notify(ref, text, home())
 
 
 # ============================================================
-# 6. ГЛАВНОЕ МЕНЮ И ПРОФИЛЬ
+# 7. ГЛАВНОЕ МЕНЮ
 # ============================================================
 
 LEVELS = [
@@ -1342,14 +1393,14 @@ LEVELS = [
 
 def level(xp):
 
-    result = LEVELS[0][1]
+    title = LEVELS[0][1]
 
     for required, name in LEVELS:
 
         if xp >= required:
-            result = name
+            title = name
 
-    return result
+    return title
 
 
 def main_keyboard(uid):
@@ -1401,13 +1452,7 @@ async def main_menu(event):
 
     clear_state(uid)
 
-    user = get_user(uid)
-
-    status = (
-        "👑 Premium"
-        if is_premium(uid)
-        else "🌈 Бесплатный"
-    )
+    person = user(uid)
 
     friends = val(
         """SELECT COUNT(*) FROM users
@@ -1415,19 +1460,25 @@ async def main_menu(event):
         (uid,),
     )
 
+    status = (
+        "👑 Premium"
+        if premium(uid)
+        else "🌈 Бесплатный"
+    )
+
     text = (
         f"💜 <b>{esc(BOT_NAME)}</b>\n\n"
-        f"Привет, <b>{esc(user['name'])}</b>! 👋\n\n"
+        f"Привет, <b>{esc(person['name'])}</b>! 👋\n\n"
         "✨ Сегодня прекрасный день, чтобы "
         "подарить кому-нибудь улыбку!\n\n"
-        "💌 Получай приятные пожелания.\n"
+        "💌 Получай тайные послания.\n"
         "💞 Проверяй совместимость.\n"
         "🎯 Узнавай настоящих друзей.\n"
         "🎁 Создавай маленькие чудеса.\n\n"
         "━━━━━━━━━━━━━━━━\n\n"
         f"💎 Статус: <b>{status}</b>\n"
-        f"🏆 Уровень: {level(user['xp'])}\n"
-        f"⭐ Опыт: <b>{user['xp']} XP</b>\n"
+        f"🏆 Уровень: {level(person['xp'])}\n"
+        f"⭐ Опыт: <b>{person['xp']} XP</b>\n"
         f"👥 Друзей: <b>{friends}</b>\n\n"
         "━━━━━━━━━━━━━━━━\n\n"
         "👇 <b>Что будем делать сегодня?</b>"
@@ -1440,95 +1491,8 @@ async def main_menu(event):
     )
 
 
-async def premium_menu(event):
-
-    uid = event.from_user.id
-
-    user = get_user(uid)
-
-    if is_premium(uid):
-
-        end = datetime.fromtimestamp(
-            user["premium_until"],
-            TZ,
-        ).strftime("%d.%m.%Y %H:%M")
-
-        status = f"👑 Активен до {end}"
-
-    else:
-
-        status = "🌈 Не активирован"
-
-    text = (
-        "💎 <b>ДаримВместе Premium</b>\n\n"
-        "Больше возможностей и приятных эмоций!\n\n"
-        "💌 До 30 пожеланий в день.\n"
-        "🎯 До 30 новых тестов в день.\n"
-        "💞 Подробное сравнение ответов.\n"
-        "🎁 До 200 желаний.\n"
-        "🎂 До 200 дней рождения.\n"
-        "👑 Премиальный статус.\n"
-        "🎲 Дополнительные игровые задания.\n\n"
-        f"Твой статус: <b>{status}</b>\n\n"
-        "🎉 Получай Premium за активных друзей!"
-    )
-
-    await screen(
-        event,
-        text,
-        kb(
-            [btn("🚀 Получить за друзей", "invite")],
-            [btn("🏠 Главное меню", "home")],
-        ),
-    )
-
-
-async def invite_menu(event):
-
-    uid = event.from_user.id
-
-    user = get_user(uid)
-
-    link = deep("r_" + user["token"])
-
-    invited = val(
-        """SELECT COUNT(*) FROM users
-           WHERE referrer=? AND activated=1""",
-        (uid,),
-    )
-
-    text = (
-        "🚀 <b>Приглашай друзей!</b>\n\n"
-        f"👥 Активных друзей: <b>{invited}</b>\n\n"
-        "🎁 <b>Твои награды:</b>\n\n"
-        "⭐ Каждый активный друг — 50 XP\n"
-        "💎 3 друга — 1 день Premium\n"
-        "💎 10 друзей — 3 дня Premium\n"
-        "💎 25 друзей — 7 дней Premium\n"
-        "💎 50 друзей — 14 дней Premium\n"
-        "💎 100 друзей — 30 дней Premium\n\n"
-        "Каждая ступень выдаётся один раз.\n\n"
-        "🔗 <b>Твоя ссылка:</b>\n"
-        f"<code>{esc(link)}</code>"
-    )
-
-    await screen(
-        event,
-        text,
-        kb(
-            [
-                share_button(
-                    "💜 Давай проверим нашу дружбу!",
-                    link,
-                )
-            ],
-            [btn("🏠 Главное меню", "home")],
-        ),
-    )
-
-
 # ============================================================
-# 7. АНОНИМНЫЕ ПОЖЕЛАНИЯ
+# 8. ПОЖЕЛАНИЯ
 # ============================================================
 
 MESSAGES = [
@@ -1559,51 +1523,13 @@ MESSAGES = [
 ]
 
 
-async def anonymous_menu(event):
-
-    uid = event.from_user.id
-
-    user = get_user(uid)
-
-    link = deep("a_" + user["token"])
-
-    count = val(
-        "SELECT COUNT(*) FROM wishes WHERE receiver=?",
-        (uid,),
-    )
-
-    await screen(
-        event,
-        "💌 <b>Тайные послания</b>\n\n"
-        "Поделись своей ссылкой с друзьями "
-        "и получай приятные пожелания!\n\n"
-        f"💝 Получено: <b>{count}</b>\n\n"
-        f"<code>{esc(link)}</code>\n\n"
-        "Получатель не видит имя отправителя. "
-        "Для защиты от злоупотреблений бот "
-        "хранит технический идентификатор отправителя.",
-        kb(
-            [
-                share_button(
-                    "💌 Отправь мне тайное пожелание!",
-                    link,
-                )
-            ],
-            [btn("📬 Мои послания", "inbox")],
-            [btn("🏠 Главное меню", "home")],
-        ),
-    )
-
-
 async def anonymous_target(event, receiver):
 
-    uid = event.from_user.id
-
-    target = get_user(receiver)
+    target = user(receiver)
 
     if (
-        receiver == uid
-        or not target
+        not target
+        or receiver == event.from_user.id
         or not target["anonymous_enabled"]
         or target["blocked"]
     ):
@@ -1616,13 +1542,12 @@ async def anonymous_target(event, receiver):
 
         return
 
-    buttons = []
+    buttons = [
 
-    for i, message in enumerate(MESSAGES):
+        [btn(text, f"wish:{receiver}:{index}")]
 
-        buttons.append(
-            [btn(message, f"wish:{receiver}:{i}")]
-        )
+        for index, text in enumerate(MESSAGES)
+    ]
 
     buttons.append(
         [btn("🏠 Главное меню", "home")]
@@ -1637,81 +1562,71 @@ async def anonymous_target(event, receiver):
 
 
 # ============================================================
-# 8. ТЕСТЫ ДРУЖБЫ И СОВМЕСТИМОСТИ
+# 9. ВОПРОСЫ ТЕСТОВ
 # ============================================================
 
 QUESTIONS = [
 
     (
-        "🎁 Какой подарок тебе нравится больше?",
-        ["💰 Деньги", "📱 Техника",
-         "🌹 Цветы", "✈️ Путешествие"],
+        "🎁 Любимый подарок?",
+        ["💰 Деньги", "📱 Техника", "🌹 Цветы", "✈️ Поездка"],
     ),
 
     (
         "🌍 Где лучше отдыхать?",
-        ["🏖 На море", "🏔 В горах",
-         "🏠 Дома", "🌆 В городе"],
+        ["🏖 Море", "🏔 Горы", "🏠 Дома", "🌆 Город"],
     ),
 
     (
         "🍕 Любимая еда?",
-        ["🍕 Пицца", "🍣 Суши",
-         "🍔 Бургер", "🍰 Десерт"],
+        ["🍕 Пицца", "🍣 Суши", "🍔 Бургер", "🍰 Десерт"],
     ),
 
     (
-        "🐾 Какое животное ближе?",
-        ["🐱 Кошка", "🐶 Собака",
-         "🐰 Кролик", "🦜 Попугай"],
+        "🐾 Любимое животное?",
+        ["🐱 Кошка", "🐶 Собака", "🐰 Кролик", "🦜 Попугай"],
     ),
 
     (
-        "🎬 Какое кино интереснее?",
-        ["😂 Комедия", "😱 Ужасы",
-         "💞 Мелодрама", "🚀 Фантастика"],
+        "🎬 Любимый жанр кино?",
+        ["😂 Комедия", "😱 Ужасы", "💞 Мелодрама", "🚀 Фантастика"],
     ),
 
     (
         "🌦 Любимое время года?",
-        ["🌸 Весна", "☀️ Лето",
-         "🍁 Осень", "❄️ Зима"],
+        ["🌸 Весна", "☀️ Лето", "🍁 Осень", "❄️ Зима"],
     ),
 
     (
         "🎨 Любимый цвет?",
-        ["💜 Фиолетовый", "❤️ Красный",
-         "💙 Синий", "💚 Зелёный"],
+        ["💜 Фиолетовый", "❤️ Красный", "💙 Синий", "💚 Зелёный"],
     ),
 
     (
-        "🥤 Что выберешь?",
-        ["☕ Кофе", "🍵 Чай",
-         "🧃 Сок", "💧 Воду"],
+        "🥤 Любимый напиток?",
+        ["☕ Кофе", "🍵 Чай", "🧃 Сок", "💧 Вода"],
     ),
 
     (
         "🎉 Как провести выходной?",
-        ["🎮 Играть", "🚶 Гулять",
-         "🎬 Смотреть кино", "😴 Спать"],
+        ["🎮 Играть", "🚶 Гулять", "🎬 Кино", "😴 Спать"],
     ),
 
     (
-        "💝 Что самое важное в подарке?",
-        ["💜 Внимание", "✨ Сюрприз",
-         "💎 Ценность", "🛠 Польза"],
+        "💝 Что важнее в подарке?",
+        ["💜 Внимание", "✨ Сюрприз", "💎 Ценность", "🛠 Польза"],
     ),
 ]
 
 
-async def start_quiz(event, kind, quiz_id=None):
+async def start_quiz(event, kind, qid=None):
 
     uid = event.from_user.id
 
-    if kind not in ("friend", "love"):
+    if kind not in ("love", "friend"):
         return
 
-    if quiz_id is None:
+    if qid is None:
 
         count = val(
             """SELECT COUNT(*) FROM quizzes
@@ -1719,17 +1634,14 @@ async def start_quiz(event, kind, quiz_id=None):
             (uid, day_start()),
         )
 
-        limit = 30 if is_premium(uid) else 3
+        limit = 30 if premium(uid) else 3
 
         if count >= limit:
 
             await screen(
                 event,
-                "🌙 Лимит создания тестов на сегодня исчерпан.",
-                kb(
-                    [btn("💎 Premium", "premium")],
-                    [btn("🏠 Главное меню", "home")],
-                ),
+                "🌙 Лимит тестов на сегодня исчерпан.",
+                home(),
             )
 
             return
@@ -1738,28 +1650,21 @@ async def start_quiz(event, kind, quiz_id=None):
 
         quiz = row(
             "SELECT * FROM quizzes WHERE id=?",
-            (quiz_id,),
+            (qid,),
         )
 
-        if not quiz or quiz["owner"] == uid:
-
-            await screen(
-                event,
-                "Этот тест недоступен.",
-                home(),
+        if (
+            not quiz
+            or quiz["owner"] == uid
+            or row(
+                "SELECT 1 FROM results WHERE quiz=? AND uid=?",
+                (qid, uid),
             )
-
-            return
-
-        if row(
-            """SELECT 1 FROM results
-               WHERE quiz=? AND uid=?""",
-            (quiz_id, uid),
         ):
 
             await screen(
                 event,
-                "✨ Ты уже проходил этот тест!",
+                "✨ Тест недоступен или уже пройден.",
                 home(),
             )
 
@@ -1767,7 +1672,7 @@ async def start_quiz(event, kind, quiz_id=None):
 
     data = {
         "kind": kind,
-        "qid": quiz_id,
+        "qid": qid,
         "answers": [],
         "session": secrets.token_hex(4),
     }
@@ -1789,31 +1694,28 @@ async def ask_question(event, data):
         else "🎯 Проверка дружбы"
     )
 
-    if data["qid"] and data["kind"] == "friend":
-
-        hint = "Угадай ответ автора теста."
-
-    else:
-
-        hint = "Выбери свой ответ."
-
     progress = (
         "🟣" * index
         + "⚪" * (len(QUESTIONS) - index)
     )
 
-    buttons = []
+    hint = (
+        "Угадай ответ автора теста."
+        if data["qid"] and data["kind"] == "friend"
+        else "Выбери свой ответ."
+    )
 
-    for position, option in enumerate(options):
+    buttons = [
 
-        buttons.append(
-            [
-                btn(
-                    option,
-                    f"answer:{data['session']}:{index}:{position}",
-                )
-            ]
-        )
+        [
+            btn(
+                option,
+                f"answer:{data['session']}:{index}:{number}",
+            )
+        ]
+
+        for number, option in enumerate(options)
+    ]
 
     buttons.append(
         [btn("❌ Отменить", "home")]
@@ -1823,9 +1725,10 @@ async def ask_question(event, data):
         event,
         f"<b>{title}</b>\n\n"
         f"{progress}\n\n"
-        f"Вопрос {index + 1} из {len(QUESTIONS)}\n\n"
+        f"Вопрос {index+1} из {len(QUESTIONS)}\n\n"
         f"<b>{question}</b>\n\n"
-        f"{hint}",
+        f"{hint}\n\n"
+        "Автор теста увидит имя и итоговый результат участника.",
         kb(*buttons),
     )
 
@@ -1834,15 +1737,15 @@ async def finish_quiz(event, data):
 
     uid = event.from_user.id
 
-    answers = data["answers"]
-
     clear_state(uid)
+
+    answers = data["answers"]
 
     if not data["qid"]:
 
-        quiz_token = token()
+        code = new_token()
 
-        quiz_id = sql(
+        qid = sql(
             """INSERT INTO quizzes
                (owner,kind,answers,token,created)
                VALUES(?,?,?,?,?)""",
@@ -1850,7 +1753,7 @@ async def finish_quiz(event, data):
                 uid,
                 data["kind"],
                 json.dumps(answers),
-                quiz_token,
+                code,
                 ts(),
             ),
         ).lastrowid
@@ -1859,10 +1762,10 @@ async def finish_quiz(event, data):
 
         await activate(uid)
 
-        link = deep("q_" + quiz_token)
+        link = deep("q_" + code)
 
         title = (
-            "💞 Давай проверим нашу совместимость!"
+            "💞 Проверим нашу совместимость?"
             if data["kind"] == "love"
             else "🎯 Насколько хорошо ты меня знаешь?"
         )
@@ -1870,11 +1773,11 @@ async def finish_quiz(event, data):
         await screen(
             event,
             "🎉 <b>Твой тест готов!</b>\n\n"
-            "Отправь ссылку друзьям и дождись результатов.\n\n"
+            "Поделись ссылкой с друзьями.\n\n"
             f"<code>{esc(link)}</code>",
             kb(
-                [share_button(title, link)],
-                [btn("🏆 Результаты", f"top:{quiz_id}")],
+                [share(title, link)],
+                [btn("🏆 Результаты", f"top:{qid}")],
                 [btn("🏠 Главное меню", "home")],
             ),
         )
@@ -1890,15 +1793,18 @@ async def finish_quiz(event, data):
 
     if not quiz:
 
-        await screen(event, "Тест не найден.", home())
+        await screen(
+            event,
+            "Тест не найден.",
+            home(),
+        )
+
         return
 
     original = json.loads(quiz["answers"])
 
     matches = sum(
-        1
-        for a, b in zip(original, answers)
-        if a == b
+        a == b for a, b in zip(original, answers)
     )
 
     score = round(matches * 100 / len(QUESTIONS))
@@ -1931,43 +1837,47 @@ async def finish_quiz(event, data):
     await activate(uid)
 
     if score >= 90:
-        result = "👑 Великолепное совпадение!"
+        title = "👑 Прекрасное совпадение!"
     elif score >= 70:
-        result = "💜 Отличный результат!"
+        title = "💜 Отличный результат!"
     elif score >= 50:
-        result = "😊 Очень неплохо!"
+        title = "😊 Очень неплохо!"
     else:
-        result = "🌈 Вы можете узнать друг друга лучше!"
+        title = "🌈 Вы можете узнать друг друга лучше!"
 
-    scale = (
-        "💜" * matches
-        + "🤍" * (len(QUESTIONS) - matches)
-    )
+    scale = "💜" * matches + "🤍" * (10 - matches)
 
     text = (
         "✨ <b>Результат теста</b>\n\n"
         f"{scale}\n\n"
         f"💎 <b>{score}%</b>\n\n"
-        f"{result}\n\n"
-        f"Совпадений: {matches} из {len(QUESTIONS)}.\n\n"
-        "Это развлекательный тест, основанный на ответах."
+        f"{title}\n\n"
+        f"Совпадений: {matches} из 10.\n\n"
+        "Результат носит развлекательный характер."
     )
 
-    if is_premium(uid):
+    if premium(uid):
 
         text += "\n\n💎 <b>Подробное сравнение:</b>\n"
 
-        for i, (a, b) in enumerate(zip(original, answers)):
+        for index, (a, b) in enumerate(
+            zip(original, answers), 1
+        ):
 
-            mark = "✅" if a == b else "❌"
+            icon = "✅" if a == b else "❌"
 
-            text += f"\n{mark} Вопрос №{i + 1}"
+            text += f"\n{icon} Вопрос №{index}"
 
     await screen(
         event,
         text,
         kb(
-            [btn("🎯 Создать свой тест", f"quiz:{data['kind']}")],
+            [
+                btn(
+                    "🎯 Создать свой тест",
+                    f"quiz:{data['kind']}",
+                )
+            ],
             [btn("🏠 Главное меню", "home")],
         ),
     )
@@ -1977,24 +1887,22 @@ async def finish_quiz(event, data):
         await media(
             uid,
             "hearts" if data["kind"] == "love" else "confetti",
-            animation=True,
+            True,
         )
 
     else:
 
         await media(uid, "welcome")
 
-    user = get_user(uid)
-
     await notify(
         quiz["owner"],
         "🎉 <b>Новый результат!</b>\n\n"
-        f"👤 {esc(user['name'])}\n"
-        f"💜 Результат: <b>{score}%</b>",
+        f"👤 {esc(user(uid)['name'])}\n"
+        f"💜 Результат: {score}%",
         kb(
             [
                 btn(
-                    "🏆 Таблица результатов",
+                    "🏆 Результаты",
                     f"top:{quiz['id']}",
                 )
             ]
@@ -2003,71 +1911,76 @@ async def finish_quiz(event, data):
 
 
 # ============================================================
-# 9. ИГРЫ
+# 10. ИГРЫ
 # ============================================================
 
-TRUTHS = [
+GAMES = {
 
-    "Какой подарок был самым запоминающимся?",
+    "truth": [
 
-    "О чём ты мечтаешь больше всего?",
+        "О чём ты мечтаешь больше всего?",
 
-    "Какой твой самый смешной поступок?",
+        "Какой подарок запомнился тебе на всю жизнь?",
 
-    "Какой суперспособностью ты хотел бы обладать?",
+        "Что всегда заставляет тебя улыбаться?",
 
-    "Куда бы ты отправился прямо сейчас?",
+        "Какую суперспособность ты хотел бы получить?",
 
-    "Что заставляет тебя улыбаться?",
+        "Какой день ты хотел бы повторить?",
 
-    "Какой день ты хотел бы повторить?",
+        "Куда ты мечтаешь отправиться?",
 
-    "Какую песню ты готов слушать бесконечно?",
+        "Что для тебя настоящая дружба?",
 
-    "Какой у тебя был самый необычный сон?",
+        "Какое твоё самое смешное воспоминание?",
 
-    "Что для тебя означает настоящая дружба?",
-]
+        "Какую песню ты можешь слушать бесконечно?",
 
-ACTIONS = [
+        "Чему ты хотел бы научиться?",
+    ],
 
-    "Изобрази любимое животное.",
+    "action": [
 
-    "Скажи добрый комплимент другу.",
+        "Изобрази любимое животное.",
 
-    "Нарисуй подарок за 20 секунд.",
+        "Скажи добрый комплимент другу.",
 
-    "Придумай смешное название своей команды.",
+        "Нарисуй подарок за 20 секунд.",
 
-    "Изобрази робота в течение 15 секунд.",
+        "Придумай смешное название команды.",
 
-    "Придумай короткое поздравление в стихах.",
+        "Изобрази робота.",
 
-    "Спой строчку из любимой песни.",
+        "Придумай короткое поздравление в стихах.",
 
-    "Покажи без слов любимый фильм.",
+        "Изобрази без слов любимый фильм.",
 
-    "Назови пять городов за десять секунд.",
+        "Расскажи смешную историю.",
 
-    "Расскажи смешную историю.",
-]
+        "Назови пять городов за десять секунд.",
 
-PREMIUM_TASKS = [
+        "Придумай необычное имя для котёнка.",
+    ],
 
-    "Придумай рекламу обычной ложки.",
+    "premium": [
 
-    "Покажи, как выглядит удивлённый пингвин.",
+        "Придумай рекламу обычной ложки.",
 
-    "Придумай три смешных названия для планеты.",
+        "Покажи удивлённого пингвина.",
 
-    "Изобрази встречу двух инопланетян.",
+        "Изобрази встречу двух инопланетян.",
 
-    "Расскажи историю, используя пять случайных слов.",
-]
+        "Придумай смешной прогноз погоды.",
+
+        "Придумай три названия для новой планеты.",
+
+        "Расскажи сказку, в которой главный герой — банан.",
+    ],
+}
 
 
 # ============================================================
-# 10. СПИСКИ ЖЕЛАНИЙ
+# 11. СПИСКИ ЖЕЛАНИЙ И ДНИ РОЖДЕНИЯ
 # ============================================================
 
 async def wishlist_menu(event, owner=None, page=0):
@@ -2076,9 +1989,9 @@ async def wishlist_menu(event, owner=None, page=0):
 
     owner = owner or uid
 
-    person = get_user(owner)
+    target = user(owner)
 
-    if not person or person["blocked"]:
+    if not target or target["blocked"]:
 
         await screen(
             event,
@@ -2093,9 +2006,9 @@ async def wishlist_menu(event, owner=None, page=0):
         (owner,),
     )
 
-    page = max(
-        0,
-        min(page, max(0, (total - 1) // 8)),
+    page = min(
+        max(0, page),
+        max(0, (total-1)//8),
     )
 
     items = rows(
@@ -2107,7 +2020,7 @@ async def wishlist_menu(event, owner=None, page=0):
 
     text = (
         "🎁 <b>Список желаний</b>\n\n"
-        f"👤 {esc(person['name'])}\n"
+        f"👤 {esc(target['name'])}\n"
         f"💝 Желаний: {total}\n\n"
     )
 
@@ -2115,71 +2028,65 @@ async def wishlist_menu(event, owner=None, page=0):
 
     for item in items:
 
-        name = item["title"]
+        title = item["title"]
 
-        text += (
-            f"✨ {esc(name)}\n"
-        )
+        text += f"✨ {esc(title)}\n"
 
         if owner == uid:
 
             buttons.append(
                 [
                     btn(
-                        f"🗑 {name[:32]}",
+                        "🗑 " + title[:30],
                         f"delwish:{item['id']}",
+                    )
+                ]
+            )
+
+        elif item["booked"] == uid:
+
+            buttons.append(
+                [
+                    btn(
+                        "↩️ Отменить: " + title[:20],
+                        f"unbook:{item['id']}",
+                    )
+                ]
+            )
+
+        elif item["booked"] is None:
+
+            buttons.append(
+                [
+                    btn(
+                        "🎁 Забронировать: " + title[:20],
+                        f"book:{item['id']}",
                     )
                 ]
             )
 
         else:
 
-            if item["booked"] == uid:
+            text += "🔒 Уже забронировано\n"
 
-                buttons.append(
-                    [
-                        btn(
-                            f"↩️ Отменить: {name[:25]}",
-                            f"unbook:{item['id']}",
-                        )
-                    ]
-                )
-
-            elif not item["booked"]:
-
-                buttons.append(
-                    [
-                        btn(
-                            f"🎁 Забронировать: {name[:23]}",
-                            f"book:{item['id']}",
-                        )
-                    ]
-                )
-
-            else:
-
-                text += "🔒 Уже забронировано\n"
-
-    navigation = []
+    nav = []
 
     if page > 0:
 
-        navigation.append(
+        nav.append(
             btn("⬅️", f"list:{owner}:{page-1}")
         )
 
-    if (page + 1) * 8 < total:
+    if (page+1)*8 < total:
 
-        navigation.append(
+        nav.append(
             btn("➡️", f"list:{owner}:{page+1}")
         )
 
-    if navigation:
-        buttons.append(navigation)
+    if nav:
+        buttons.append(nav)
 
     if owner == uid:
-
-        link = deep("w_" + person["token"])
 
         buttons.append(
             [btn("➕ Добавить желание", "addwish")]
@@ -2187,9 +2094,9 @@ async def wishlist_menu(event, owner=None, page=0):
 
         buttons.append(
             [
-                share_button(
+                share(
                     "🎁 Вот мой список желаний!",
-                    link,
+                    deep("w_" + target["token"]),
                 )
             ]
         )
@@ -2201,10 +2108,6 @@ async def wishlist_menu(event, owner=None, page=0):
     await screen(event, text, kb(*buttons))
 
 
-# ============================================================
-# 11. ДНИ РОЖДЕНИЯ
-# ============================================================
-
 async def birthdays_menu(event, page=0):
 
     uid = event.from_user.id
@@ -2214,41 +2117,37 @@ async def birthdays_menu(event, page=0):
         (uid,),
     )
 
-    page = max(
-        0,
-        min(page, max(0, (total - 1) // 8)),
+    page = min(
+        max(0, page),
+        max(0, (total-1)//8),
     )
 
     items = rows(
         """SELECT * FROM birthdays
            WHERE owner=?
-           ORDER BY month,day
-           LIMIT 8 OFFSET ?""",
+           ORDER BY month,day LIMIT 8 OFFSET ?""",
         (uid, page * 8),
     )
 
     text = (
         "🎂 <b>Дни рождения</b>\n\n"
-        "Я напомню тебе о важных датах "
-        "за 7 дней, за день и в сам праздник.\n\n"
+        "Напоминания за 7 дней, за день "
+        "и в сам праздник.\n\n"
     )
 
     buttons = []
 
     for item in items:
 
-        name = item["name"]
-
         text += (
-            f"🎉 {item['day']:02d}."
-            f"{item['month']:02d} — "
-            f"{esc(name)}\n"
+            f"🎉 {item['day']:02d}.{item['month']:02d}"
+            f" — {esc(item['name'])}\n"
         )
 
         buttons.append(
             [
                 btn(
-                    f"🗑 {name[:30]}",
+                    "🗑 " + item["name"][:30],
                     f"delbirth:{item['id']}",
                 )
             ]
@@ -2262,7 +2161,7 @@ async def birthdays_menu(event, page=0):
             btn("⬅️", f"birthpage:{page-1}")
         )
 
-    if (page + 1) * 8 < total:
+    if (page+1)*8 < total:
 
         nav.append(
             btn("➡️", f"birthpage:{page+1}")
@@ -2279,16 +2178,104 @@ async def birthdays_menu(event, page=0):
         [btn("🏠 Главное меню", "home")]
     )
 
-    await screen(
-        event,
-        text,
-        kb(*buttons),
+    await screen(event, text, kb(*buttons))
+
+
+# ============================================================
+# 12. МОНИТОРИНГ СЕРВЕРА БЕЗ ВНЕШНИХ БИБЛИОТЕК
+# ============================================================
+
+def server_statistics():
+
+    disk = shutil.disk_usage(BASE)
+
+    uptime = timedelta(seconds=ts() - STARTED)
+
+    bot_ram = "Нет данных"
+    load_average = "Нет данных"
+    memory_limit = "Нет данных"
+
+    try:
+
+        with open(
+            "/proc/self/status",
+            encoding="utf-8",
+        ) as file:
+
+            for line in file:
+
+                if line.startswith("VmRSS:"):
+
+                    amount = int(line.split()[1])
+
+                    bot_ram = f"{amount / 1024:.1f} МБ"
+
+                    break
+
+    except (OSError, ValueError, IndexError):
+
+        pass
+
+    try:
+
+        load = os.getloadavg()
+
+        load_average = (
+            f"{load[0]:.2f} / "
+            f"{load[1]:.2f} / "
+            f"{load[2]:.2f}"
+        )
+
+    except (AttributeError, OSError):
+
+        pass
+
+    try:
+
+        limit_file = Path(
+            "/sys/fs/cgroup/memory.max"
+        )
+
+        limit = limit_file.read_text().strip()
+
+        if limit.isdigit():
+
+            memory_limit = (
+                f"{int(limit) / 1024**2:.0f} МБ"
+            )
+
+    except (OSError, ValueError):
+
+        pass
+
+    db_size = 0
+
+    for path in (
+        DB_PATH,
+        Path(str(DB_PATH) + "-wal"),
+        Path(str(DB_PATH) + "-shm"),
+    ):
+
+        try:
+            db_size += path.stat().st_size
+        except OSError:
+            pass
+
+    return (
+        "🖥 <b>СОСТОЯНИЕ СЕРВЕРА</b>\n\n"
+        f"⚙️ Видимых ядер: {os.cpu_count() or '—'}\n"
+        f"📊 Средняя нагрузка: {load_average}\n\n"
+        f"🧠 Память бота: {bot_ram}\n"
+        f"📦 Лимит контейнера: {memory_limit}\n\n"
+        f"💾 Свободно: {disk.free / 1024**3:.2f} ГБ\n"
+        f"🗄 SQLite: {db_size / 1024**2:.2f} МБ\n"
+        f"💾 Копий: {len(list(BACKUPS.glob('*.db')))}\n"
+        f"🎨 Графических файлов: {len(list(ASSETS.iterdir()))}\n"
+        f"⏱ Время работы: {uptime}\n\n"
+        f"💳 ЮMoney: {esc(YM_STATUS)}\n\n"
+        "🟢 Процесс работает"
     )
 
-
-# ============================================================
-# 12. АДМИНИСТРАТОР
-# ============================================================
 
 def statistics():
 
@@ -2304,36 +2291,29 @@ def statistics():
         (day_start(),),
     )
 
-    premium = val(
+    premium_count = val(
         "SELECT COUNT(*) FROM users WHERE premium_until>?",
         (ts(),),
     )
 
-    referrals = val(
+    invited = val(
         """SELECT COUNT(*) FROM users
-           WHERE referrer IS NOT NULL AND activated=1"""
+           WHERE activated=1 AND referrer IS NOT NULL"""
     )
 
-    quizzes = val("SELECT COUNT(*) FROM quizzes")
-
-    results = val("SELECT COUNT(*) FROM results")
-
-    wishes = val("SELECT COUNT(*) FROM wishes")
-
     return (
-        "👑 <b>ДАРИМВМЕСТЕ 4.0</b>\n\n"
+        "👑 <b>ДАРИМВМЕСТЕ 4.1</b>\n\n"
         "📊 <b>Статистика проекта</b>\n\n"
-        f"👥 Пользователей: <b>{total}</b>\n"
-        f"🆕 Новых сегодня: <b>{new}</b>\n"
-        f"🔥 Активных сегодня: <b>{active}</b>\n"
-        f"🚀 Активных приглашённых: <b>{referrals}</b>\n\n"
-        f"💎 Активный Premium: <b>{premium}</b>\n"
-        f"🎯 Создано тестов: <b>{quizzes}</b>\n"
-        f"🏆 Пройдено тестов: <b>{results}</b>\n"
-        f"💌 Пожеланий: <b>{wishes}</b>\n\n"
-        "💳 <b>ЮMoney</b>\n"
-        f"Статус: {esc(YM_STATUS)}\n\n"
-        "Premium в этой версии бонусный.\n"
+        f"👥 Пользователей: {total}\n"
+        f"🆕 Сегодня: {new}\n"
+        f"🔥 Активных сегодня: {active}\n"
+        f"🚀 Приглашённых: {invited}\n"
+        f"💎 Бонусный Premium: {premium_count}\n\n"
+        f"🎯 Тестов: {val('SELECT COUNT(*) FROM quizzes')}\n"
+        f"🏆 Результатов: {val('SELECT COUNT(*) FROM results')}\n"
+        f"💌 Пожеланий: {val('SELECT COUNT(*) FROM wishes')}\n"
+        f"🎁 Желаний: {val('SELECT COUNT(*) FROM wishlist')}\n\n"
+        f"💳 ЮMoney: {esc(YM_STATUS)}\n\n"
         "Платные подписки не подключены."
     )
 
@@ -2359,35 +2339,9 @@ def admin_keyboard():
 
         [btn("🖥 Состояние сервера", "server")],
 
-        [btn("🎨 Проверить стикеры", "testmedia")],
+        [btn("🎨 Проверить оформление", "testmedia")],
 
         [btn("🏠 Главное меню", "home")],
-    )
-
-
-def server_statistics():
-
-    ram = psutil.virtual_memory()
-
-    disk = shutil.disk_usage(BASE)
-
-    proc = psutil.Process()
-
-    uptime = timedelta(
-        seconds=ts() - STARTED_AT
-    )
-
-    return (
-        "🖥 <b>Состояние сервера</b>\n\n"
-        f"⚙️ CPU: {psutil.cpu_percent()}%\n"
-        f"🧠 RAM сервера: {ram.percent}%\n"
-        f"🤖 RAM процесса: "
-        f"{proc.memory_info().rss / 1024**2:.1f} МБ\n"
-        f"💾 Свободно: {disk.free / 1024**3:.2f} ГБ\n"
-        f"📦 SQLite: {DB_PATH.stat().st_size / 1024**2:.2f} МБ\n"
-        f"⏱ Время работы: {uptime}\n\n"
-        f"🎨 Графических файлов: "
-        f"{len(list(ASSETS.iterdir()))}"
     )
 
 
@@ -2395,35 +2349,49 @@ def server_statistics():
 # 13. РЕЗЕРВНОЕ КОПИРОВАНИЕ
 # ============================================================
 
-def create_backup():
+backup_lock = asyncio.Lock()
 
-    if shutil.disk_usage(BASE).free < 200 * 1024**2:
-        raise RuntimeError("Недостаточно свободного места")
 
-    name = now().strftime(
-        "backup_%Y-%m-%d_%H-%M-%S"
+def build_backup():
+
+    required = max(
+        100 * 1024**2,
+        DB_PATH.stat().st_size * 2,
     )
 
-    path = BACKUPS / f"{name}.db"
+    if shutil.disk_usage(BASE).free < required:
+
+        raise RuntimeError(
+            "Недостаточно свободного места"
+        )
+
+    name = now().strftime(
+        "backup_%Y-%m-%d_%H-%M-%S_%f.db"
+    )
+
+    path = BACKUPS / name
 
     source = sqlite3.connect(DB_PATH)
 
-    destination = sqlite3.connect(path)
+    target = sqlite3.connect(path)
 
     try:
 
-        source.backup(destination)
+        source.backup(target)
 
-        result = destination.execute(
+        check = target.execute(
             "PRAGMA quick_check"
         ).fetchone()
 
-        if not result or result[0] != "ok":
-            raise RuntimeError("Ошибка проверки копии")
+        if not check or check[0] != "ok":
+
+            raise RuntimeError(
+                "Ошибка проверки копии"
+            )
 
     finally:
 
-        destination.close()
+        target.close()
         source.close()
 
     cutoff = time.time() - BACKUP_KEEP * 86400
@@ -2431,12 +2399,10 @@ def create_backup():
     for old in BACKUPS.glob("backup_*.db"):
 
         if old.stat().st_mtime < cutoff:
+
             old.unlink(missing_ok=True)
 
     return path
-
-
-backup_lock = asyncio.Lock()
 
 
 async def backup_database():
@@ -2444,17 +2410,13 @@ async def backup_database():
     async with backup_lock:
 
         return await asyncio.to_thread(
-            create_backup
+            build_backup
         )
 
 
 # ============================================================
-# 14. ЮMONEY — МОНИТОРИНГ ВХОДЯЩИХ ОПЕРАЦИЙ
+# 14. ЮMONEY — ТОЛЬКО МОНИТОРИНГ
 # ============================================================
-
-class WalletError(Exception):
-    pass
-
 
 async def ym_request(session, method, data=None):
 
@@ -2463,10 +2425,8 @@ async def ym_request(session, method, data=None):
         "Accept": "application/json",
     }
 
-    url = f"https://yoomoney.ru/api/{method}"
-
     async with session.post(
-        url,
+        f"https://yoomoney.ru/api/{method}",
         headers=headers,
         data=data or {},
         allow_redirects=False,
@@ -2474,7 +2434,7 @@ async def ym_request(session, method, data=None):
 
         if response.status != 200:
 
-            raise WalletError(
+            raise RuntimeError(
                 f"HTTP {response.status}"
             )
 
@@ -2483,19 +2443,21 @@ async def ym_request(session, method, data=None):
         )
 
         if not isinstance(result, dict):
-            raise WalletError("invalid_response")
+
+            raise RuntimeError("invalid_response")
 
         if result.get("error"):
 
             code = str(result["error"])
 
-            if not re.fullmatch(
+            if re.fullmatch(
                 r"[A-Za-z0-9_-]{1,64}",
                 code,
             ):
-                code = "api_error"
 
-            raise WalletError(code)
+                raise RuntimeError(code)
+
+            raise RuntimeError("api_error")
 
         return result
 
@@ -2505,40 +2467,37 @@ async def check_wallet(session):
     global YM_STATUS
 
     info = await ym_request(
-        session,
-        "account-info",
+        session, "account-info"
     )
 
     if str(info.get("account", "")) != YM_WALLET:
 
-        raise WalletError("wallet_mismatch")
+        raise RuntimeError("wallet_mismatch")
 
     key = f"wallet_checkpoint:{YM_WALLET}"
 
+    init_key = f"wallet_initialized:{YM_WALLET}"
+
     checkpoint = setting(key)
 
-    initialized = setting(
-        f"wallet_initialized:{YM_WALLET}"
-    ) == "1"
+    initialized = setting(init_key) == "1"
 
     collected = []
 
     newest = None
-
     cursor = None
-
     found = False
-
     exhausted = False
 
     for _ in range(20):
 
         params = {
-            "records": "50",
             "type": "deposition",
+            "records": "50",
         }
 
         if cursor is not None:
+
             params["start_record"] = str(cursor)
 
         result = await ym_request(
@@ -2550,9 +2509,16 @@ async def check_wallet(session):
         operations = result.get("operations")
 
         if not isinstance(operations, list):
-            raise WalletError("invalid_history")
+
+            raise RuntimeError("invalid_history")
 
         for operation in operations:
+
+            if (
+                operation.get("status") != "success"
+                or operation.get("direction") != "in"
+            ):
+                continue
 
             operation_id = str(
                 operation.get("operation_id") or ""
@@ -2561,17 +2527,13 @@ async def check_wallet(session):
             if not operation_id:
                 continue
 
-            if (
-                operation.get("direction") != "in"
-                or operation.get("status") != "success"
-            ):
-                continue
-
             if newest is None:
                 newest = operation_id
 
             if operation_id == checkpoint:
+
                 found = True
+
                 break
 
             try:
@@ -2586,10 +2548,11 @@ async def check_wallet(session):
                 ValueError,
             ):
 
-                raise WalletError("invalid_amount")
+                raise RuntimeError("invalid_amount")
 
             if not amount.is_finite() or amount <= 0:
-                raise WalletError("invalid_amount")
+
+                raise RuntimeError("invalid_amount")
 
             collected.append(
                 (
@@ -2599,77 +2562,41 @@ async def check_wallet(session):
                 )
             )
 
-        if found or not initialized:
+        if found:
             break
 
         next_cursor = result.get("next_record")
 
         if next_cursor is None or next_cursor == "":
+
             exhausted = True
+
             break
 
-        if str(next_cursor) == str(cursor):
-            raise WalletError("pagination_error")
+        if not initialized and newest:
+            break
+
+        if str(cursor) == str(next_cursor):
+
+            raise RuntimeError("pagination_error")
 
         cursor = next_cursor
 
-    if not initialized:
+    if initialized and checkpoint and not found:
 
-        # Первая проверка не выдаёт предыдущие
-        # поступления за новые операции.
+        raise RuntimeError("checkpoint_not_found")
 
-        sql("BEGIN IMMEDIATE")
+    if not checkpoint and not exhausted and not newest:
 
-        try:
+        raise RuntimeError("history_limit")
 
-            for operation_id, amount, operation_date in collected:
+    if initialized and not checkpoint and not exhausted:
 
-                sql(
-                    """INSERT OR IGNORE INTO wallet_operations
-                       (wallet,operation_id,amount,operation_date,
-                        notified,created)
-                       VALUES(?,?,?,?,1,?)""",
-                    (
-                        YM_WALLET,
-                        operation_id,
-                        amount,
-                        operation_date,
-                        ts(),
-                    ),
-                )
+        raise RuntimeError("history_limit")
 
-            save_setting(key, newest or "")
+    with transaction():
 
-            save_setting(
-                f"wallet_initialized:{YM_WALLET}",
-                "1",
-            )
-
-            sql("COMMIT")
-
-        except Exception:
-            sql("ROLLBACK")
-            raise
-
-        YM_STATUS = "✅ Подключён"
-
-        return
-
-    if checkpoint and not found:
-
-        YM_STATUS = "⚠️ Необходима ручная сверка"
-
-        raise WalletError("checkpoint_not_found")
-
-    if not checkpoint and not exhausted:
-
-        raise WalletError("history_limit")
-
-    sql("BEGIN IMMEDIATE")
-
-    try:
-
-        for operation_id, amount, operation_date in reversed(
+        for oid, amount, operation_date in reversed(
             collected
         ):
 
@@ -2677,24 +2604,21 @@ async def check_wallet(session):
                 """INSERT OR IGNORE INTO wallet_operations
                    (wallet,operation_id,amount,operation_date,
                     notified,created)
-                   VALUES(?,?,?,?,0,?)""",
+                   VALUES(?,?,?,?,?,?)""",
                 (
                     YM_WALLET,
-                    operation_id,
+                    oid,
                     amount,
                     operation_date,
+                    0 if initialized else 1,
                     ts(),
                 ),
             )
 
         if newest:
-            save_setting(key, newest)
+            save(key, newest)
 
-        sql("COMMIT")
-
-    except Exception:
-        sql("ROLLBACK")
-        raise
+        save(init_key, "1")
 
     YM_STATUS = "✅ Подключён"
 
@@ -2709,30 +2633,27 @@ async def check_wallet(session):
 
         delivered = await notify(
             OWNER_ID,
-            "💳 <b>Входящее поступление ЮMoney</b>\n\n"
-            f"💰 Сумма: <b>{esc(payment['amount'])} ₽</b>\n"
+            "💳 <b>Новое поступление ЮMoney</b>\n\n"
+            f"💰 Сумма: {esc(payment['amount'])} ₽\n"
             f"📅 Дата: {esc(payment['operation_date'])}\n"
-            f"🧾 Операция: "
-            f"<code>{esc(payment['operation_id'])}</code>\n\n"
-            "Поступление на кошелёк. "
-            "Принадлежность к доходам проекта не определена.",
+            f"🧾 Операция: <code>{esc(payment['operation_id'])}</code>\n\n"
+            "Принадлежность поступления к доходам "
+            "проекта не определена.",
             force=True,
         )
 
-        if delivered:
-
-            sql(
-                """UPDATE wallet_operations
-                   SET notified=1
-                   WHERE wallet=? AND operation_id=?""",
-                (
-                    YM_WALLET,
-                    payment["operation_id"],
-                ),
-            )
-
-        else:
+        if not delivered:
             break
+
+        sql(
+            """UPDATE wallet_operations
+               SET notified=1
+               WHERE wallet=? AND operation_id=?""",
+            (
+                YM_WALLET,
+                payment["operation_id"],
+            ),
+        )
 
 
 async def wallet_loop():
@@ -2741,7 +2662,7 @@ async def wallet_loop():
 
     if not YM_ENABLED:
 
-        YM_STATUS = "Отключён в настройках"
+        YM_STATUS = "Отключён"
 
         return
 
@@ -2751,7 +2672,7 @@ async def wallet_loop():
         or "ВСТАВЬ" in YM_TOKEN
     ):
 
-        YM_STATUS = "Не заполнены настройки ЮMoney"
+        YM_STATUS = "Не заполнены настройки"
 
         return
 
@@ -2767,13 +2688,23 @@ async def wallet_loop():
 
                 await check_wallet(session)
 
-            except WalletError as error:
+            except RuntimeError as error:
 
-                YM_STATUS = f"⚠️ {error}"
+                code = str(error)
+
+                if re.fullmatch(
+                    r"[A-Za-z0-9_ -]{1,70}",
+                    code,
+                ):
+
+                    YM_STATUS = f"⚠️ {code}"
+
+                else:
+
+                    YM_STATUS = "⚠️ Ошибка API"
 
                 log.warning(
-                    "Ошибка ЮMoney: %s",
-                    error,
+                    "ЮMoney: %s", YM_STATUS
                 )
 
             except Exception as error:
@@ -2781,7 +2712,7 @@ async def wallet_loop():
                 YM_STATUS = "⚠️ Ошибка соединения"
 
                 log.warning(
-                    "Сбой ЮMoney: %s",
+                    "ЮMoney: %s",
                     type(error).__name__,
                 )
 
@@ -2789,7 +2720,7 @@ async def wallet_loop():
 
 
 # ============================================================
-# 15. КОМАНДЫ TELEGRAM
+# 15. КОМАНДЫ БОТА
 # ============================================================
 
 @dp.message(CommandStart())
@@ -2807,10 +2738,9 @@ async def start_handler(message: Message):
     kind, _, code = payload.partition("_")
 
     target = None
-
     referrer = None
 
-    if kind in ("a", "r", "w") and code:
+    if kind in ("r", "a", "w") and code:
 
         target = row(
             """SELECT * FROM users
@@ -2819,6 +2749,7 @@ async def start_handler(message: Message):
         )
 
         if target:
+
             referrer = target["id"]
 
     elif kind == "q" and code:
@@ -2831,6 +2762,7 @@ async def start_handler(message: Message):
         )
 
         if target:
+
             referrer = target["owner"]
 
     new = register(
@@ -2838,11 +2770,11 @@ async def start_handler(message: Message):
         referrer,
     )
 
-    user = get_user(uid)
+    if user(uid)["blocked"]:
 
-    if user["blocked"]:
-
-        await message.answer("Доступ ограничен.")
+        await message.answer(
+            "Доступ ограничен."
+        )
 
         return
 
@@ -2872,12 +2804,6 @@ async def start_handler(message: Message):
 
     if target and kind == "q":
 
-        if target["owner"] == uid:
-
-            await main_menu(message)
-
-            return
-
         await start_quiz(
             message,
             target["kind"],
@@ -2897,19 +2823,18 @@ async def menu_handler(message: Message):
 
     register(message.from_user)
 
-    if get_user(message.from_user.id)["blocked"]:
-        return
+    if not user(message.from_user.id)["blocked"]:
 
-    await main_menu(message)
+        await main_menu(message)
 
 
 @dp.message(Command("admin"))
 async def admin_handler(message: Message):
 
-    if message.chat.type != "private":
-        return
-
-    if message.from_user.id != OWNER_ID:
+    if (
+        message.chat.type != "private"
+        or message.from_user.id != OWNER_ID
+    ):
         return
 
     register(message.from_user)
@@ -2929,8 +2854,7 @@ async def id_handler(message: Message):
         return
 
     await message.answer(
-        "🆔 Твой Telegram ID:\n"
-        f"<code>{message.from_user.id}</code>"
+        f"🆔 Твой ID:\n<code>{message.from_user.id}</code>"
     )
 
 
@@ -2951,9 +2875,9 @@ async def callback_handler(c: CallbackQuery):
 
     register(c.from_user)
 
-    user = get_user(uid)
+    person = user(uid)
 
-    if user["blocked"]:
+    if person["blocked"]:
 
         await c.answer(
             "Доступ ограничен",
@@ -2962,19 +2886,17 @@ async def callback_handler(c: CallbackQuery):
 
         return
 
-    current_time = time.monotonic()
+    moment = time.monotonic()
 
-    if current_time - callback_times.get(uid, 0) < 0.25:
+    if moment - LAST_CLICK.get(uid, 0) < 0.25:
 
         await c.answer()
 
         return
 
-    callback_times[uid] = current_time
+    LAST_CLICK[uid] = moment
 
-    data = c.data or ""
-
-    parts = data.split(":")
+    parts = (c.data or "").split(":")
 
     action = parts[0]
 
@@ -2985,23 +2907,33 @@ async def callback_handler(c: CallbackQuery):
         "finduser",
         "ban",
         "unban",
-        "backup",
         "server",
+        "backup",
         "testmedia",
     }
 
     if action in admin_actions and uid != OWNER_ID:
 
         await c.answer(
-            "Недостаточно прав",
+            "Нет доступа",
             show_alert=True,
         )
 
         return
 
-    await c.answer()
+    try:
+
+        await c.answer()
+
+    except TelegramAPIError:
+
+        pass
 
     try:
+
+        if action != "answer":
+
+            clear_state(uid)
 
         if action == "home":
 
@@ -3009,112 +2941,167 @@ async def callback_handler(c: CallbackQuery):
 
         elif action == "premium":
 
-            await premium_menu(c)
+            if premium(uid):
+
+                end = datetime.fromtimestamp(
+                    person["premium_until"],
+                    TZ,
+                ).strftime("%d.%m.%Y %H:%M")
+
+                status = f"👑 Активен до {end}"
+
+            else:
+
+                status = "🌈 Не активирован"
+
+            await screen(
+                c,
+                "💎 <b>ДаримВместе Premium</b>\n\n"
+                "💌 До 30 пожеланий в день.\n"
+                "🎯 До 30 новых тестов в день.\n"
+                "💞 Подробное сравнение ответов.\n"
+                "🎁 До 200 желаний.\n"
+                "🎂 До 200 дней рождения.\n"
+                "👑 Премиальный статус.\n"
+                "🎲 Дополнительные задания.\n\n"
+                f"Статус: <b>{status}</b>\n\n"
+                "🎉 Получай Premium за приглашения!",
+                kb(
+                    [btn("🚀 Пригласить друзей", "invite")],
+                    [btn("🏠 Главное меню", "home")],
+                ),
+            )
 
         elif action == "invite":
 
-            await invite_menu(c)
+            link = deep("r_" + person["token"])
+
+            count = val(
+                """SELECT COUNT(*) FROM users
+                   WHERE referrer=? AND activated=1""",
+                (uid,),
+            )
+
+            await screen(
+                c,
+                "🚀 <b>Приглашай друзей!</b>\n\n"
+                f"👥 Активных друзей: {count}\n\n"
+                "⭐ Каждый активный друг — 50 XP\n"
+                "💎 3 друга — 1 день Premium\n"
+                "💎 10 друзей — 3 дня\n"
+                "💎 25 друзей — 7 дней\n"
+                "💎 50 друзей — 14 дней\n"
+                "💎 100 друзей — 30 дней\n\n"
+                "Каждая ступень выдаётся один раз.\n\n"
+                f"<code>{esc(link)}</code>",
+                kb(
+                    [share("💜 Давай проверим нашу дружбу!", link)],
+                    [btn("🏠 Главное меню", "home")],
+                ),
+            )
 
         elif action == "profile":
 
             registered = datetime.fromtimestamp(
-                user["created"],
+                person["created"],
                 TZ,
             ).strftime("%d.%m.%Y")
 
-            completed = val(
-                "SELECT COUNT(*) FROM results WHERE uid=?",
-                (uid,),
-            )
-
-            received = val(
-                "SELECT COUNT(*) FROM wishes WHERE receiver=?",
-                (uid,),
-            )
-
             status = (
                 "👑 Premium"
-                if is_premium(uid)
+                if premium(uid)
                 else "🌈 Бесплатный"
             )
 
             await screen(
                 c,
                 "👤 <b>Мой профиль</b>\n\n"
-                f"💜 {esc(user['name'])}\n"
+                f"💜 {esc(person['name'])}\n"
                 f"🆔 <code>{uid}</code>\n"
-                f"📅 С нами с {registered}\n\n"
+                f"📅 С нами с {registered}\n"
                 f"💎 Статус: {status}\n"
-                f"🏆 Уровень: {level(user['xp'])}\n"
-                f"⭐ Опыт: {user['xp']} XP\n"
-                f"🎯 Пройдено тестов: {completed}\n"
-                f"💌 Получено пожеланий: {received}",
+                f"🏆 {level(person['xp'])}\n"
+                f"⭐ Опыт: {person['xp']} XP",
                 home(),
             )
 
         elif action == "rewards":
 
-            count = val(
-                "SELECT COUNT(*) FROM rewards WHERE uid=?",
-                (uid,),
-            )
-
             text = (
-                "🏆 <b>Твои достижения</b>\n\n"
-                f"⭐ Всего опыта: {user['xp']} XP\n"
-                f"🎁 Начислений наград: {count}\n\n"
+                "🏆 <b>Достижения</b>\n\n"
+                f"⭐ Твой опыт: {person['xp']} XP\n\n"
             )
 
-            for required, name in LEVELS:
+            for required, title in LEVELS:
 
                 mark = (
                     "✅"
-                    if user["xp"] >= required
+                    if person["xp"] >= required
                     else "🔒"
                 )
 
                 text += (
-                    f"{mark} {name} — {required} XP\n"
+                    f"{mark} {title} — {required} XP\n"
                 )
 
             await screen(c, text, home())
 
         elif action == "daily":
 
-            received = reward(
-                uid,
-                f"daily:{today()}",
-                15,
-            )
+            with transaction():
+
+                received = reward(
+                    uid,
+                    f"daily:{today()}",
+                    15,
+                )
 
             if received:
 
                 await screen(
                     c,
                     "🎉 <b>Ежедневный бонус!</b>\n\n"
-                    "⭐ Ты получил 15 XP.\n\n"
+                    "⭐ Тебе начислено 15 XP.\n\n"
                     "Возвращайся завтра!",
                     home(),
                 )
 
                 await media(
-                    uid,
-                    "confetti",
-                    animation=True,
+                    uid, "confetti", True
                 )
 
             else:
 
                 await screen(
                     c,
-                    "🌙 Сегодня ты уже получил бонус.\n\n"
-                    "Приходи завтра!",
+                    "🌙 Сегодня ты уже получил бонус.",
                     home(),
                 )
 
         elif action == "anonymous":
 
-            await anonymous_menu(c)
+            link = deep("a_" + person["token"])
+
+            count = val(
+                """SELECT COUNT(*) FROM wishes
+                   WHERE receiver=?""",
+                (uid,),
+            )
+
+            await screen(
+                c,
+                "💌 <b>Тайные послания</b>\n\n"
+                "Поделись ссылкой с друзьями!\n\n"
+                f"📬 Получено: {count}\n\n"
+                f"<code>{esc(link)}</code>\n\n"
+                "Получатель не видит отправителя. "
+                "Бот хранит его ID для ограничения спама.",
+                kb(
+                    [share("💌 Отправь мне пожелание!", link)],
+                    [btn("📬 Мои послания", "inbox")],
+                    [btn("🏠 Главное меню", "home")],
+                ),
+            )
 
         elif action == "inbox":
 
@@ -3128,30 +3115,28 @@ async def callback_handler(c: CallbackQuery):
             text = "📬 <b>Мои послания</b>\n\n"
 
             if not items:
-
                 text += "Пока посланий нет."
 
             for item in items:
 
-                text += (
-                    f"{MESSAGES[item['kind']]}\n\n"
-                )
+                if 0 <= item["kind"] < len(MESSAGES):
+
+                    text += MESSAGES[item["kind"]] + "\n\n"
 
             await screen(c, text, home())
 
         elif action == "wish":
 
             receiver = int(parts[1])
-
             index = int(parts[2])
 
-            target = get_user(receiver)
+            target = user(receiver)
 
             if (
                 not target
+                or receiver == uid
                 or target["blocked"]
                 or not target["anonymous_enabled"]
-                or receiver == uid
                 or not 0 <= index < len(MESSAGES)
             ):
 
@@ -3163,19 +3148,19 @@ async def callback_handler(c: CallbackQuery):
 
                 return
 
-            sent_count = val(
+            count = val(
                 """SELECT COUNT(*) FROM wishes
                    WHERE sender=? AND day=?""",
                 (uid, today()),
             )
 
-            limit = 30 if is_premium(uid) else 5
+            limit = 30 if premium(uid) else 5
 
-            if sent_count >= limit:
+            if count >= limit:
 
                 await screen(
                     c,
-                    "🌙 Лимит пожеланий на сегодня исчерпан.",
+                    "Лимит пожеланий на сегодня исчерпан.",
                     home(),
                 )
 
@@ -3198,8 +3183,8 @@ async def callback_handler(c: CallbackQuery):
 
                 await screen(
                     c,
-                    "💌 Сегодня ты уже отправлял "
-                    "пожелание этому человеку.",
+                    "Сегодня ты уже отправлял "
+                    "этому человеку пожелание.",
                     home(),
                 )
 
@@ -3211,12 +3196,13 @@ async def callback_handler(c: CallbackQuery):
 
             delivered = await notify(
                 receiver,
-                "💌 <b>Новое тайное послание!</b>\n\n"
-                f"{MESSAGES[index]}",
+                "💌 <b>Тайное послание!</b>\n\n"
+                + MESSAGES[index],
                 home(),
             )
 
             if delivered:
+
                 await media(receiver, "letter")
 
             await screen(
@@ -3229,24 +3215,20 @@ async def callback_handler(c: CallbackQuery):
 
             kind = parts[1]
 
-            if kind not in ("love", "friend"):
+            if kind not in ("friend", "love"):
                 return
 
             title = (
                 "💞 Совместимость"
                 if kind == "love"
-                else "🎯 Кто меня знает лучше?"
+                else "🎯 Проверка дружбы"
             )
 
             await screen(
                 c,
                 f"<b>{title}</b>\n\n"
-                "Ответь на 10 вопросов, затем "
-                "отправь ссылку своим друзьям.\n\n"
-                "Результаты рассчитываются "
-                "по совпадениям ответов.\n\n"
-                "Имя и результат участника будут "
-                "доступны автору теста.",
+                "Ответь на 10 вопросов и отправь "
+                "ссылку друзьям!",
                 kb(
                     [btn("🚀 Создать тест", f"begin:{kind}")],
                     [btn("📊 Мои тесты", "myquizzes")],
@@ -3260,39 +3242,44 @@ async def callback_handler(c: CallbackQuery):
 
         elif action == "answer":
 
-            state, quiz_data = get_state(uid)
+            state, data = get_state(uid)
 
             if state != "quiz":
+
+                await screen(
+                    c,
+                    "Сеанс теста завершён.",
+                    home(),
+                )
+
                 return
 
-            session_id = parts[1]
-
-            position = int(parts[2])
-
+            index = int(parts[2])
             selected = int(parts[3])
 
             if (
-                quiz_data["session"] != session_id
-                or len(quiz_data["answers"]) != position
+                data["session"] != parts[1]
+                or len(data["answers"]) != index
                 or not 0 <= selected <= 3
             ):
+
                 return
 
-            quiz_data["answers"].append(selected)
+            data["answers"].append(selected)
 
-            if len(quiz_data["answers"]) >= len(QUESTIONS):
+            if len(data["answers"]) == len(QUESTIONS):
 
-                await finish_quiz(c, quiz_data)
+                await finish_quiz(c, data)
 
             else:
 
-                set_state(uid, "quiz", quiz_data)
+                set_state(uid, "quiz", data)
 
-                await ask_question(c, quiz_data)
+                await ask_question(c, data)
 
         elif action == "myquizzes":
 
-            tests = rows(
+            items = rows(
                 """SELECT * FROM quizzes
                    WHERE owner=?
                    ORDER BY id DESC LIMIT 10""",
@@ -3301,19 +3288,19 @@ async def callback_handler(c: CallbackQuery):
 
             buttons = []
 
-            for test in tests:
+            for item in items:
 
                 icon = (
                     "💞"
-                    if test["kind"] == "love"
+                    if item["kind"] == "love"
                     else "🎯"
                 )
 
                 buttons.append(
                     [
                         btn(
-                            f"{icon} Тест №{test['id']}",
-                            f"top:{test['id']}",
+                            f"{icon} Тест №{item['id']}",
+                            f"top:{item['id']}",
                         )
                     ]
                 )
@@ -3330,12 +3317,12 @@ async def callback_handler(c: CallbackQuery):
 
         elif action == "top":
 
-            quiz_id = int(parts[1])
+            qid = int(parts[1])
 
             quiz = row(
                 """SELECT * FROM quizzes
                    WHERE id=? AND owner=?""",
-                (quiz_id, uid),
+                (qid, uid),
             )
 
             if not quiz:
@@ -3348,31 +3335,29 @@ async def callback_handler(c: CallbackQuery):
                    WHERE r.quiz=?
                    ORDER BY r.score DESC,r.created
                    LIMIT 15""",
-                (quiz_id,),
+                (qid,),
             )
 
             text = "🏆 <b>Таблица результатов</b>\n\n"
 
             if not results:
-                text += "Пока никто не прошёл тест."
+                text += "Тест пока никто не прошёл."
 
             for i, result in enumerate(results, 1):
 
                 text += (
-                    f"{i}. {esc(result['name'][:35])} — "
-                    f"<b>{result['score']}%</b>\n"
+                    f"{i}. {esc(result['name'][:35])} "
+                    f"— {result['score']}%\n"
                 )
-
-            link = deep("q_" + quiz["token"])
 
             await screen(
                 c,
                 text,
                 kb(
                     [
-                        share_button(
+                        share(
                             "🎯 Пройди мой тест!",
-                            link,
+                            deep("q_" + quiz["token"]),
                         )
                     ],
                     [btn("🏠 Главное меню", "home")],
@@ -3381,50 +3366,39 @@ async def callback_handler(c: CallbackQuery):
 
         elif action == "games":
 
-            buttons = [
-
-                [btn("🤔 Правда", "game:truth")],
-
-                [btn("🎭 Действие", "game:action")],
-
-                [btn("💎 Особые задания", "game:premium")],
-
-                [btn("🏠 Главное меню", "home")],
-            ]
-
             await screen(
                 c,
                 "🎲 <b>Игры для друзей</b>\n\n"
                 "Выберите задание и играйте вместе!",
-                kb(*buttons),
+                kb(
+                    [btn("🤔 Правда", "game:truth")],
+                    [btn("🎭 Действие", "game:action")],
+                    [btn("💎 Особые задания", "game:premium")],
+                    [btn("🏠 Главное меню", "home")],
+                ),
             )
 
         elif action == "game":
 
-            game = parts[1]
+            kind = parts[1]
 
-            if game == "premium":
-
-                if not is_premium(uid):
-
-                    await premium_menu(c)
-
-                    return
-
-                collection = PREMIUM_TASKS
-
-            elif game == "truth":
-
-                collection = TRUTHS
-
-            elif game == "action":
-
-                collection = ACTIONS
-
-            else:
+            if kind not in GAMES:
                 return
 
-            task = secrets.choice(collection)
+            if kind == "premium" and not premium(uid):
+
+                await screen(
+                    c,
+                    "💎 Эти задания доступны с Premium.",
+                    kb(
+                        [btn("💎 Получить Premium", "premium")],
+                        [btn("🏠 Главное меню", "home")],
+                    ),
+                )
+
+                return
+
+            task = secrets.choice(GAMES[kind])
 
             reward(uid, "first_game", 10)
 
@@ -3433,7 +3407,7 @@ async def callback_handler(c: CallbackQuery):
                 "🎲 <b>Твоё задание</b>\n\n"
                 f"✨ {esc(task)}",
                 kb(
-                    [btn("🔄 Следующее", f"game:{game}")],
+                    [btn("🔄 Следующее", f"game:{kind}")],
                     [btn("🎮 Другие игры", "games")],
                     [btn("🏠 Главное меню", "home")],
                 ),
@@ -3457,15 +3431,15 @@ async def callback_handler(c: CallbackQuery):
 
             await screen(
                 c,
-                "🎁 Напиши название желаемого подарка.\n\n"
-                "Например: Беспроводные наушники.",
+                "🎁 Напиши название желаемого подарка.",
                 cancel(),
             )
 
         elif action == "delwish":
 
             sql(
-                "DELETE FROM wishlist WHERE id=? AND owner=?",
+                """DELETE FROM wishlist
+                   WHERE id=? AND owner=?""",
                 (int(parts[1]), uid),
             )
 
@@ -3489,9 +3463,9 @@ async def callback_handler(c: CallbackQuery):
             if action == "book":
 
                 sql(
-                    """UPDATE wishlist SET booked=?
-                       WHERE id=?
-                       AND owner!=?
+                    """UPDATE wishlist
+                       SET booked=?
+                       WHERE id=? AND owner!=?
                        AND booked IS NULL""",
                     (uid, item_id, uid),
                 )
@@ -3499,15 +3473,13 @@ async def callback_handler(c: CallbackQuery):
             else:
 
                 sql(
-                    """UPDATE wishlist SET booked=NULL
+                    """UPDATE wishlist
+                       SET booked=NULL
                        WHERE id=? AND booked=?""",
                     (item_id, uid),
                 )
 
-            await wishlist_menu(
-                c,
-                item["owner"],
-            )
+            await wishlist_menu(c, item["owner"])
 
         elif action == "birthdays":
 
@@ -3516,8 +3488,7 @@ async def callback_handler(c: CallbackQuery):
         elif action == "birthpage":
 
             await birthdays_menu(
-                c,
-                int(parts[1]),
+                c, int(parts[1])
             )
 
         elif action == "addbirth":
@@ -3544,7 +3515,7 @@ async def callback_handler(c: CallbackQuery):
 
         elif action in ("settings", "toggle"):
 
-            allowed = {
+            fields = {
                 "stickers": "🎁 Стикеры",
                 "animations": "✨ Анимации",
                 "notifications": "🔔 Уведомления",
@@ -3555,7 +3526,7 @@ async def callback_handler(c: CallbackQuery):
 
                 field = parts[1]
 
-                if field not in allowed:
+                if field not in fields:
                     return
 
                 sql(
@@ -3565,13 +3536,17 @@ async def callback_handler(c: CallbackQuery):
                     (uid,),
                 )
 
-            user = get_user(uid)
+            current_user = user(uid)
 
             buttons = []
 
-            for field, title in allowed.items():
+            for field, title in fields.items():
 
-                mark = "✅" if user[field] else "❌"
+                mark = (
+                    "✅"
+                    if current_user[field]
+                    else "❌"
+                )
 
                 buttons.append(
                     [
@@ -3589,37 +3564,22 @@ async def callback_handler(c: CallbackQuery):
             await screen(
                 c,
                 "⚙️ <b>Настройки</b>\n\n"
-                "Нажми на параметр, чтобы изменить его.",
+                "Нажми на параметр для изменения.",
                 kb(*buttons),
             )
 
         elif action == "help":
 
-            text = (
-                "💬 <b>Помощь</b>\n\n"
-                "💌 Создай ссылку для пожеланий.\n"
-                "🎯 Создай тест и отправь друзьям.\n"
-                "🎁 Добавляй свои желания.\n"
-                "🎂 Сохраняй важные даты.\n"
-                "💎 Получай бонусный Premium.\n\n"
-                "Команды:\n"
-                "/start — запуск\n"
-                "/menu — главное меню\n"
-                "/cancel — отмена\n"
-                "/id — твой ID\n\n"
-                "Бот хранит Telegram ID, имя, игровые "
-                "результаты и добавленные данные. "
-                "Не добавляй чувствительную информацию."
-            )
-
             buttons = []
 
-            if re.fullmatch(r"[A-Za-z0-9_]{5,32}", SUPPORT):
+            if re.fullmatch(
+                r"[A-Za-z0-9_]{5,32}", SUPPORT
+            ):
 
                 buttons.append(
                     [
                         url_btn(
-                            "💬 Написать в поддержку",
+                            "💬 Поддержка",
                             f"https://t.me/{SUPPORT}",
                         )
                     ]
@@ -3629,16 +3589,38 @@ async def callback_handler(c: CallbackQuery):
                 [btn("🏠 Главное меню", "home")]
             )
 
-            await screen(c, text, kb(*buttons))
+            await screen(
+                c,
+                "💜 <b>Помощь</b>\n\n"
+                "/start — запуск\n"
+                "/menu — главное меню\n"
+                "/cancel — отмена\n"
+                "/id — твой ID\n\n"
+                "Создавай тесты, приглашай друзей "
+                "и получай приятные пожелания!\n\n"
+                "Бот хранит Telegram ID, имя, "
+                "результаты игр и введённые данные. "
+                "Не добавляй конфиденциальные сведения.",
+                kb(*buttons),
+            )
 
         elif action == "admin":
-
-            clear_state(uid)
 
             await screen(
                 c,
                 statistics(),
                 admin_keyboard(),
+            )
+
+        elif action == "server":
+
+            await screen(
+                c,
+                server_statistics(),
+                kb(
+                    [btn("🔄 Обновить", "server")],
+                    [btn("👑 Админ-панель", "admin")],
+                ),
             )
 
         elif action == "wallet":
@@ -3652,15 +3634,14 @@ async def callback_handler(c: CallbackQuery):
 
             masked = (
                 "****" + YM_WALLET[-4:]
-                if YM_WALLET
-                else "Не задан"
+                if YM_WALLET else "Не указан"
             )
 
             text = (
                 "💳 <b>ЮMoney</b>\n\n"
                 f"👛 Кошелёк: {esc(masked)}\n"
                 f"📡 Статус: {esc(YM_STATUS)}\n\n"
-                "📋 Последние сохранённые поступления:\n\n"
+                "Последние сохранённые поступления:\n\n"
             )
 
             for payment in operations:
@@ -3672,7 +3653,7 @@ async def callback_handler(c: CallbackQuery):
 
             text += (
                 "Это поступления на кошелёк, "
-                "а не подтверждённая прибыль бота."
+                "а не подтверждённая выручка бота."
             )
 
             await screen(
@@ -3684,39 +3665,25 @@ async def callback_handler(c: CallbackQuery):
                 ),
             )
 
-        elif action in {
+        elif action in (
             "givepremium",
             "finduser",
             "ban",
             "unban",
-        }:
+        ):
 
             set_state(uid, action)
 
-            text = (
-                "Введите Telegram ID пользователя."
-            )
+            text = "Введите Telegram ID пользователя."
 
             if action == "givepremium":
 
                 text = (
                     "💎 Введите ID и количество дней.\n\n"
-                    "Пример:\n"
                     "<code>123456789 30</code>"
                 )
 
             await screen(c, text, cancel())
-
-        elif action == "server":
-
-            await screen(
-                c,
-                server_statistics(),
-                kb(
-                    [btn("🔄 Обновить", "server")],
-                    [btn("👑 Админ-панель", "admin")],
-                ),
-            )
 
         elif action == "backup":
 
@@ -3741,25 +3708,31 @@ async def callback_handler(c: CallbackQuery):
 
         elif action == "testmedia":
 
+            graphics_status = (
+                "✅ Pillow установлен"
+                if PIL_AVAILABLE
+                else "⚠️ Pillow отсутствует"
+            )
+
             await screen(
                 c,
-                "🎨 Проверка оформления.",
+                "🎨 <b>Проверка оформления</b>\n\n"
+                f"{graphics_status}\n"
+                f"Файлов: {len(list(ASSETS.iterdir()))}",
                 admin_keyboard(),
             )
 
-            for name in ("welcome", "love", "premium"):
+            for name in (
+                "welcome", "love", "premium"
+            ):
 
                 await media(uid, name)
 
                 await asyncio.sleep(0.8)
 
-            await media(
-                uid,
-                "confetti",
-                animation=True,
-            )
+            await media(uid, "confetti", True)
 
-    except (ValueError, IndexError, KeyError):
+    except (ValueError, IndexError, KeyError, OverflowError):
 
         await screen(
             c,
@@ -3770,7 +3743,8 @@ async def callback_handler(c: CallbackQuery):
     except Exception as error:
 
         log.error(
-            "Ошибка обработчика: %s",
+            "Ошибка кнопки %s: %s",
+            action,
             type(error).__name__,
         )
 
@@ -3783,7 +3757,7 @@ async def callback_handler(c: CallbackQuery):
 
 
 # ============================================================
-# 17. ОБРАБОТКА ТЕКСТОВОГО ВВОДА
+# 17. ТЕКСТОВЫЙ ВВОД
 # ============================================================
 
 @dp.message(F.text)
@@ -3796,9 +3770,7 @@ async def text_handler(message: Message):
 
     register(message.from_user)
 
-    user = get_user(uid)
-
-    if user["blocked"]:
+    if user(uid)["blocked"]:
         return
 
     text = message.text.strip()
@@ -3807,7 +3779,9 @@ async def text_handler(message: Message):
 
     if state == "addwish":
 
-        if not 2 <= len(text) <= 80:
+        title = " ".join(text.split())
+
+        if not 2 <= len(title) <= 80:
 
             await message.answer(
                 "Название должно содержать от 2 до 80 символов."
@@ -3815,12 +3789,12 @@ async def text_handler(message: Message):
 
             return
 
-        limit = 200 if is_premium(uid) else 10
-
         count = val(
             "SELECT COUNT(*) FROM wishlist WHERE owner=?",
             (uid,),
         )
+
+        limit = 200 if premium(uid) else 10
 
         if count >= limit:
 
@@ -3837,11 +3811,7 @@ async def text_handler(message: Message):
             """INSERT INTO wishlist
                (owner,title,created)
                VALUES(?,?,?)""",
-            (
-                uid,
-                " ".join(text.split()),
-                ts(),
-            ),
+            (uid, title, ts()),
         )
 
         clear_state(uid)
@@ -3857,6 +3827,8 @@ async def text_handler(message: Message):
         try:
 
             date_text, name = text.split(maxsplit=1)
+
+            name = " ".join(name.split())
 
             if not 1 <= len(name) <= 50:
                 raise ValueError
@@ -3875,12 +3847,12 @@ async def text_handler(message: Message):
 
             return
 
-        limit = 200 if is_premium(uid) else 10
-
         count = val(
             "SELECT COUNT(*) FROM birthdays WHERE owner=?",
             (uid,),
         )
+
+        limit = 200 if premium(uid) else 10
 
         if count >= limit:
 
@@ -3897,12 +3869,7 @@ async def text_handler(message: Message):
             """INSERT INTO birthdays
                (owner,name,month,day)
                VALUES(?,?,?,?)""",
-            (
-                uid,
-                " ".join(name.split()),
-                date.month,
-                date.day,
-            ),
+            (uid, name, date.month, date.day),
         )
 
         clear_state(uid)
@@ -3922,12 +3889,12 @@ async def text_handler(message: Message):
 
         return
 
-    if uid == OWNER_ID and state in {
+    if uid == OWNER_ID and state in (
         "givepremium",
         "finduser",
         "ban",
         "unban",
-    }:
+    ):
 
         try:
 
@@ -3938,7 +3905,7 @@ async def text_handler(message: Message):
             if not 0 < target_id < 2**63:
                 raise ValueError
 
-            target = get_user(target_id)
+            target = user(target_id)
 
             if not target:
 
@@ -3958,46 +3925,50 @@ async def text_handler(message: Message):
                 if not 1 <= days <= 365:
                     raise ValueError
 
-                sql("BEGIN IMMEDIATE")
+                with transaction():
 
-                try:
-
-                    grant_premium(
+                    give_premium(
                         target_id,
                         days,
                         "admin",
                     )
 
-                    sql("COMMIT")
-
-                except Exception:
-
-                    sql("ROLLBACK")
-
-                    raise
+                    clear_state(uid)
 
                 result = (
                     f"💎 Premium выдан на {days} дн."
                 )
 
-                await notify(
+                delivered = await notify(
                     target_id,
                     "🎉 <b>Поздравляем!</b>\n\n"
                     f"Тебе подарили Premium на {days} дн.",
                     home(),
                 )
 
+                if delivered:
+
+                    await media(
+                        target_id, "sparkles", True
+                    )
+
             elif state == "finduser":
+
+                status = (
+                    "Да" if premium(target_id) else "Нет"
+                )
+
+                blocked = (
+                    "Да" if target["blocked"] else "Нет"
+                )
 
                 result = (
                     "👤 <b>Пользователь</b>\n\n"
                     f"🆔 {target_id}\n"
                     f"Имя: {esc(target['name'])}\n"
                     f"Опыт: {target['xp']}\n"
-                    f"Premium: "
-                    f"{'Да' if is_premium(target_id) else 'Нет'}\n"
-                    f"Блокировка: "
-                    f"{'Да' if target['blocked'] else 'Нет'}"
+                    f"Premium: {status}\n"
+                    f"Блокировка: {blocked}"
                 )
 
             else:
@@ -4010,7 +3981,7 @@ async def text_handler(message: Message):
 
                     return
 
-                blocked = 1 if state == "ban" else 0
+                blocked = int(state == "ban")
 
                 sql(
                     "UPDATE users SET blocked=? WHERE id=?",
@@ -4042,7 +4013,7 @@ async def text_handler(message: Message):
 
 
 # ============================================================
-# 18. АВТОМАТИЧЕСКИЕ НАПОМИНАНИЯ
+# 18. НАПОМИНАНИЯ О ДНЯХ РОЖДЕНИЯ
 # ============================================================
 
 async def birthday_reminders():
@@ -4054,23 +4025,25 @@ async def birthday_reminders():
 
     for offset in (0, 1, 7):
 
-        target = current.date() + timedelta(days=offset)
+        target = current.date() + timedelta(
+            days=offset
+        )
 
-        dates = [
-            (target.month, target.day)
-        ]
+        dates = [(target.month, target.day)]
 
-        if (
-            target.month == 2
-            and target.day == 28
-            and not calendar.isleap(target.year)
-        ):
+        if target.month == 2 and target.day == 28:
 
-            dates.append((2, 29))
+            try:
+
+                datetime(target.year, 2, 29)
+
+            except ValueError:
+
+                dates.append((2, 29))
 
         for month, day in dates:
 
-            birthdays = rows(
+            items = rows(
                 """SELECT b.* FROM birthdays b
                    JOIN users u ON u.id=b.owner
                    WHERE b.month=? AND b.day=?
@@ -4079,10 +4052,10 @@ async def birthday_reminders():
                 (month, day),
             )
 
-            for birthday in birthdays:
+            for item in items:
 
                 key = (
-                    f"birthday:{birthday['id']}:"
+                    f"birthday:{item['id']}:"
                     f"{target.isoformat()}:{offset}"
                 )
 
@@ -4090,6 +4063,7 @@ async def birthday_reminders():
                     "SELECT 1 FROM notices WHERE key=?",
                     (key,),
                 ):
+
                     continue
 
                 when = {
@@ -4099,10 +4073,10 @@ async def birthday_reminders():
                 }[offset]
 
                 delivered = await notify(
-                    birthday["owner"],
+                    item["owner"],
                     "🎂 <b>Напоминание!</b>\n\n"
                     f"{when} день рождения:\n"
-                    f"💜 <b>{esc(birthday['name'])}</b>\n\n"
+                    f"💜 <b>{esc(item['name'])}</b>\n\n"
                     "Не забудь поздравить!",
                     home(),
                 )
@@ -4118,11 +4092,11 @@ async def birthday_reminders():
                     if offset == 0:
 
                         await media(
-                            birthday["owner"],
+                            item["owner"],
                             "birthday",
                         )
 
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.1)
 
 
 # ============================================================
@@ -4133,11 +4107,11 @@ async def automation_loop():
 
     while True:
 
+        current = now()
+
+        day = today()
+
         try:
-
-            current = now()
-
-            day = today()
 
             if (
                 current.hour >= REPORT_HOUR
@@ -4155,10 +4129,16 @@ async def automation_loop():
 
                 if delivered:
 
-                    save_setting(
-                        "last_report",
-                        day,
-                    )
+                    save("last_report", day)
+
+        except Exception as error:
+
+            log.error(
+                "Ошибка отчёта: %s",
+                type(error).__name__,
+            )
+
+        try:
 
             if (
                 current.hour >= BACKUP_HOUR
@@ -4167,22 +4147,39 @@ async def automation_loop():
 
                 await backup_database()
 
-                save_setting(
-                    "last_backup",
-                    day,
+                save("last_backup", day)
+
+                log.info(
+                    "Резервная копия создана"
                 )
 
-            if (
-                ts() - int(setting("last_reminders", "0"))
-                >= 1800
-            ):
+        except Exception as error:
+
+            log.error(
+                "Ошибка резервной копии: %s",
+                type(error).__name__,
+            )
+
+        try:
+
+            last = int(
+                setting("last_reminders", "0")
+            )
+
+            if ts() - last >= 1800:
 
                 await birthday_reminders()
 
-                save_setting(
-                    "last_reminders",
-                    ts(),
-                )
+                save("last_reminders", ts())
+
+        except Exception as error:
+
+            log.error(
+                "Ошибка напоминаний: %s",
+                type(error).__name__,
+            )
+
+        try:
 
             if setting("last_cleanup") != day:
 
@@ -4205,21 +4202,17 @@ async def automation_loop():
 
                 sql("PRAGMA optimize")
 
-                save_setting(
-                    "last_cleanup",
-                    day,
-                )
+                save("last_cleanup", day)
 
-            expired_callbacks = [
-
-                uid for uid, moment in callback_times.items()
-
+            expired = [
+                uid
+                for uid, moment in LAST_CLICK.items()
                 if time.monotonic() - moment > 600
             ]
 
-            for uid in expired_callbacks:
+            for uid in expired:
 
-                callback_times.pop(uid, None)
+                LAST_CLICK.pop(uid, None)
 
             disk = shutil.disk_usage(BASE)
 
@@ -4239,15 +4232,12 @@ async def automation_loop():
                     force=True,
                 )
 
-                save_setting(
-                    "disk_warning",
-                    ts(),
-                )
+                save("disk_warning", ts())
 
         except Exception as error:
 
             log.error(
-                "Ошибка автопилота: %s",
+                "Ошибка обслуживания: %s",
                 type(error).__name__,
             )
 
@@ -4255,7 +4245,7 @@ async def automation_loop():
 
 
 # ============================================================
-# 20. ЗАПУСК БОТА
+# 20. НАСТРОЙКА TELEGRAM
 # ============================================================
 
 async def configure_bot():
@@ -4304,53 +4294,71 @@ async def configure_bot():
     )
 
 
+# ============================================================
+# 21. ЗАПУСК
+# ============================================================
+
 async def main():
 
-    global BOT_USERNAME
-
-    log.info("Запуск ДаримВместе 4.0")
+    global USERNAME
 
     tasks = []
+
+    log.info("Запуск ДаримВместе 4.1")
 
     try:
 
         me = await bot.get_me()
 
-        BOT_USERNAME = me.username
+        USERNAME = me.username
 
         log.info(
-            "Бот подключён: @%s",
-            BOT_USERNAME,
+            "Telegram подключён: @%s",
+            USERNAME,
+        )
+
+        log.info("SQLite подключена")
+
+        log.info(
+            "Pillow: %s",
+            "установлен"
+            if PIL_AVAILABLE else "отсутствует",
         )
 
         try:
 
             await asyncio.to_thread(
-                generate_assets
+                generate_graphics
             )
 
         except Exception as error:
 
-            log.error(
-                "Ошибка генерации графики: %s",
+            log.warning(
+                "Графика отключена: %s",
                 type(error).__name__,
             )
 
-        if setting(f"configured:{BOT_USERNAME}") != "4.0":
+        if setting(
+            f"configured:{USERNAME}"
+        ) != "4.1":
 
             try:
 
                 await configure_bot()
 
-                save_setting(
-                    f"configured:{BOT_USERNAME}",
-                    "4.0",
+                save(
+                    f"configured:{USERNAME}",
+                    "4.1",
+                )
+
+                log.info(
+                    "Команды и описание обновлены"
                 )
 
             except TelegramAPIError:
 
                 log.warning(
-                    "Не удалось обновить описание бота"
+                    "Не удалось обновить описание"
                 )
 
         await bot.delete_webhook(
@@ -4369,21 +4377,22 @@ async def main():
             )
         )
 
-        if get_user(OWNER_ID):
+        if user(OWNER_ID):
 
             await notify(
                 OWNER_ID,
-                "💜 <b>ДаримВместе 4.0 запущен!</b>\n\n"
+                "💜 <b>ДаримВместе 4.1 запущен!</b>\n\n"
                 "✅ Telegram подключён\n"
                 "✅ SQLite подключена\n"
                 "✅ Автопилот запущен\n"
-                f"🎨 Графических файлов: "
-                f"{len(list(ASSETS.iterdir()))}\n\n"
+                f"🎨 Файлов графики: {len(list(ASSETS.iterdir()))}\n\n"
                 "👑 Панель владельца: /admin",
                 force=True,
             )
 
-        log.info("ДаримВместе готов принимать пользователей")
+        log.info(
+            "ДаримВместе 4.1 готов принимать пользователей"
+        )
 
         await dp.start_polling(
             bot,
@@ -4394,6 +4403,7 @@ async def main():
     finally:
 
         for task in tasks:
+
             task.cancel()
 
         if tasks:
