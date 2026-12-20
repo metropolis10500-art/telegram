@@ -1,4083 +1,2608 @@
 import asyncio
 import html
-import io
-import json
 import logging
 import os
 import random
 import re
 import secrets
-import shutil
 import sqlite3
+import threading
 import time
-
-from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlencode
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import aiohttp
-
-from aiohttp import web
-
-from aiogram import Bot, Dispatcher
-from aiogram.client.default import DefaultBotProperties
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramAPIError
-
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    Message,
     CallbackQuery,
-    InlineKeyboardMarkup,
     InlineKeyboardButton,
-    BufferedInputFile,
-    BotCommand
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
 )
 
 try:
-    import qrcode
-
-    from PIL import Image, ImageDraw, ImageFont
-
-    GRAPHICS_AVAILABLE = True
-
+    from aiogram.client.default import DefaultBotProperties
 except ImportError:
-    GRAPHICS_AVAILABLE = False
+    DefaultBotProperties = None
+
+VERSION = "2.3.1"
+DEFAULT_YM_REDIRECT_URI = "https://example.com"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+log = logging.getLogger("otkrovenno")
 
 
-# ============================================================
-# ОТКРОВЕННО 1.0
-# ============================================================
+# ---------------------------------------------------------------------------
+# Конфигурация и тарифы
+# ---------------------------------------------------------------------------
 
-VERSION = "1.0"
+YM_PREMIUM_TARIFFS: dict[int, int] = {
+    7: 99,
+    30: 249,
+    90: 599,
+}
 
-BASE = Path(__file__).resolve().parent
+YM_COIN_TARIFFS: dict[int, int] = {
+    300: 79,
+    1000: 199,
+    3000: 499,
+}
 
-BACKUPS = BASE / "backups"
-BACKUPS.mkdir(exist_ok=True)
+BONUS_PREMIUM_TARIFFS: dict[int, int] = {
+    7: 500,
+    30: 1500,
+}
 
-TZ = timezone(timedelta(hours=3))
+HINT_PRICE_COINS = 150
+
+PORTRAIT_TRAITS: list[tuple[str, str]] = [
+    ("kind", "💛 Добрый"),
+    ("funny", "😂 Смешной"),
+    ("mystery", "🌙 Загадочный"),
+    ("honest", "💎 Искренний"),
+    ("charisma", "🔥 Харизматичный"),
+    ("reliable", "🛡 Надёжный"),
+]
+
+COMPLIMENT_TEMPLATES: list[str] = [
+    "У тебя невероятно тёплая энергетика — рядом с тобой всегда спокойнее.",
+    "Ты умеешь поддерживать людей так, как мало кто умеет.",
+    "Твоё чувство юмора реально спасает даже самые тяжёлые дни!",
+    "Мне всегда нравилось, как ты мыслишь и смотришь на мир.",
+    "Ты гораздо круче, чем иногда о себе думаешь. Не сомневайся в себе!",
+    "С тобой хочется общаться часами — ты очень интересный человек.",
+]
+
+MENU_SCREENS: dict[str, str] = {
+    "home": "🏠 Главное меню",
+    "inbox": "📥 Входящие сообщения",
+    "read_message": "📩 Просмотр сообщения",
+    "links": "🔗 Мои ссылки",
+    "share": "📤 Поделиться ссылкой",
+    "likes": "❤️ Лайки",
+    "portrait": "🎭 Анонимный портрет",
+    "vote": "🗳 Голосование за черту",
+    "write": "✍️ Написать анонимку",
+    "compliments": "💌 Комплименты",
+    "shop": "🏪 Магазин",
+    "shop_ym": "💳 Оплата ЮMoney",
+    "shop_bonus": "🪙 Покупка за монеты",
+    "refs": "👥 Рефералы",
+    "profile": "👤 Профиль",
+    "stats": "📊 Статистика",
+    "settings": "⚙️ Настройки",
+    "publish": "🌐 Каталог анкет",
+    "public_profile": "🪪 Публичный профиль",
+    "admin": "👑 Админ-панель",
+}
 
 
-# ============================================================
-# ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ
-# ============================================================
-
-def load_env():
-    path = BASE / ".env"
-
-    if not path.exists():
-        return
-
-    for line in path.read_text(
-        encoding="utf-8-sig"
-    ).splitlines():
-
-        line = line.strip()
-
-        if not line or line.startswith("#"):
-            continue
-
-        if "=" not in line:
-            continue
-
-        key, value = line.split("=", 1)
-
-        key = key.strip()
-        value = value.strip()
-
-        if (
-            len(value) >= 2
-            and value[0] == value[-1]
-            and value[0] in ("'", '"')
-        ):
-            value = value[1:-1]
-
-        os.environ.setdefault(key, value)
+def _env_str(keys: str | tuple[str, ...], default: str = "") -> str:
+    if isinstance(keys, str):
+        keys = (keys,)
+    for k in keys:
+        val = os.getenv(k)
+        if val is not None and val.strip() != "":
+            return val.strip()
+    return default
 
 
-load_env()
-
-
-def env_int(name, default):
+def _env_int(keys: str | tuple[str, ...], default: int) -> int:
+    raw = _env_str(keys, "")
+    if not raw:
+        return default
     try:
-        return int(os.getenv(name, str(default)))
+        return int(raw)
     except ValueError:
         return default
 
 
-def env_bool(name, default=False):
-    return os.getenv(
-        name, str(default)
-    ).lower().strip() in {
-        "1", "true", "yes", "on"
-    }
+def _env_bool(keys: str | tuple[str, ...], default: bool) -> bool:
+    raw = _env_str(keys, "").lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on", "да")
 
 
-TOKEN = os.getenv("BOT_TOKEN", "").strip()
+@dataclass
+class Config:
+    bot_token: str
+    owner_id: int
+    bot_name: str
+    support_username: str
+    data_dir: Path
+    db_path: Path
+    backups_dir: Path
+    backup_hour: int
+    backup_keep_days: int
+    report_hour: int
+    msg_cooldown: int
+    free_messages_day: int
+    msg_max_length: int
+    ym_enabled: bool
+    ym_wallet: str
+    ym_token: str
+    ym_interval: int
 
-OWNER_ID = env_int("OWNER_ID", 0)
+    @classmethod
+    def from_env(cls) -> "Config":
+        base_dir = Path(__file__).resolve().parent
+        data_dir_raw = _env_str("DATA_DIR", "")
+        data_dir = Path(data_dir_raw) if data_dir_raw else base_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
 
-BOT_NAME = os.getenv(
-    "BOT_NAME", "Откровенно"
-).strip()
+        db_override = _env_str("DB_PATH", "")
+        db_path = Path(db_override) if db_override else (data_dir / "darim_v4.db")
+        db_path.parent.mkdir(parents=True, exist_ok=True)
 
-SUPPORT = os.getenv(
-    "SUPPORT_USERNAME", ""
-).strip().lstrip("@")
+        backups_dir = data_dir / "backups"
+        backups_dir.mkdir(parents=True, exist_ok=True)
 
-DB_PATH = Path(
-    os.getenv("DB_PATH", "darim_v4.db")
-)
-
-if not DB_PATH.is_absolute():
-    DB_PATH = BASE / DB_PATH
-
-DB_PATH.parent.mkdir(
-    parents=True,
-    exist_ok=True
-)
-
-WEB_ENABLED = env_bool("WEB_ENABLED")
-
-WEB_PORT = env_int(
-    "PORT", env_int("WEB_PORT", 8080)
-)
-
-WEB_URL = os.getenv(
-    "WEB_URL", ""
-).strip().rstrip("/")
-
-YM_ENABLED = env_bool("YOOMONEY_ENABLED")
-
-YM_WALLET = os.getenv(
-    "YOOMONEY_WALLET", ""
-).strip()
-
-YM_TOKEN = os.getenv(
-    "YOOMONEY_TOKEN", ""
-).strip()
-
-YM_INTERVAL = max(
-    120, env_int("YOOMONEY_INTERVAL", 300)
-)
-
-DAILY_REPORT_HOUR = env_int(
-    "DAILY_REPORT_HOUR", 21
-)
-
-BACKUP_HOUR = env_int(
-    "BACKUP_HOUR", 4
-)
-
-BACKUP_KEEP = max(
-    1, env_int("BACKUP_KEEP_DAYS", 3)
-)
-
-MESSAGE_LIMIT_DAY = max(
-    1, env_int("MESSAGE_LIMIT_DAY", 30)
-)
-
-MESSAGE_LIMIT_PERSON = max(
-    1, env_int("MESSAGE_LIMIT_PERSON", 3)
-)
-
-MESSAGE_COOLDOWN = max(
-    5, env_int("MESSAGE_COOLDOWN", 30)
-)
-
-MAX_MESSAGE_LENGTH = min(
-    1500,
-    max(100, env_int("MAX_MESSAGE_LENGTH", 800))
-)
-
-MIN_VOTES = max(
-    3, env_int("MIN_PORTRET_VOTES", 3)
-)
-
-MONTHLY_TARGET = max(
-    1, env_int("MONTHLY_TARGET", 1000000)
-)
+        return cls(
+            bot_token=_env_str("BOT_TOKEN", ""),
+            owner_id=_env_int("OWNER_ID", 0),
+            bot_name=_env_str("BOT_NAME", "Откровенно"),
+            support_username=_env_str("SUPPORT_USERNAME", "@support"),
+            data_dir=data_dir,
+            db_path=db_path,
+            backups_dir=backups_dir,
+            backup_hour=_env_int("BACKUP_HOUR", 4) % 24,
+            backup_keep_days=max(1, _env_int("BACKUP_KEEP_DAYS", 3)),
+            report_hour=_env_int(("DAILY_REPORT_HOUR", "REPORT_HOUR"), 21) % 24,
+            msg_cooldown=max(0, _env_int("MESSAGE_COOLDOWN", 30)),
+            free_messages_day=max(1, _env_int(("FREE_MESSAGES_DAY", "MESSAGE_LIMIT"), 30)),
+            msg_max_length=max(50, min(3500, _env_int("MESSAGE_MAX_LENGTH", 800))),
+            ym_enabled=_env_bool("YOOMONEY_ENABLED", True),
+            ym_wallet=_env_str("YOOMONEY_WALLET", ""),
+            ym_token=_env_str("YOOMONEY_TOKEN", ""),
+            ym_interval=max(30, _env_int("YOOMONEY_INTERVAL", 300)),
+        )
 
 
-# ============================================================
-# ЛОГИРОВАНИЕ
-# ============================================================
-
-logging.basicConfig(
-    level=logging.INFO,
-    format=(
-        "%(asctime)s | %(levelname)s | %(message)s"
-    )
-)
-
-log = logging.getLogger("otkrovenno")
-
-logging.getLogger(
-    "aiohttp.access"
-).setLevel(logging.WARNING)
+CFG = Config.from_env()
+BOT_USERNAME = ""
+STATE: dict[int, dict[str, Any]] = {}
+LAST_MSG_TS: dict[int, int] = {}
+LAST_PAY_CHECK: dict[int, int] = {}
 
 
-# ============================================================
-# ОБЩИЕ ФУНКЦИИ
-# ============================================================
+# ---------------------------------------------------------------------------
+# Утилиты
+# ---------------------------------------------------------------------------
 
-def ts():
+def now_ts() -> int:
     return int(time.time())
 
 
-def now():
-    return datetime.now(TZ)
+def today_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
 
 
-def today():
-    return now().date().isoformat()
+def esc(text: Any) -> str:
+    return html.escape(str(text or ""), quote=False)
 
 
-def day_start():
-    return int(
-        now().replace(
-            hour=0,
-            minute=0,
-            second=0,
-            microsecond=0
-        ).timestamp()
-    )
+def clip_plain(text: str, limit: int) -> str:
+    s = (text or "").strip()
+    if len(s) <= limit:
+        return s
+    return s[: max(1, limit - 1)] + "…"
 
 
-def date_text(value):
-    if not value:
+def fmt_dt(ts: int) -> str:
+    if not ts:
         return "—"
+    return datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
 
-    return datetime.fromtimestamp(
-        int(value), TZ
-    ).strftime("%d.%m.%Y %H:%M")
 
-
-def esc(value):
-    return html.escape(str(value), quote=True)
-
-
-def number(value):
-    return f"{int(value):,}".replace(",", " ")
-
-
-def make_token():
-    return secrets.token_urlsafe(12)
-
-
-def progress(value, maximum, length=10):
-    count = min(
-        length,
-        max(
-            0,
-            int(value / max(1, maximum) * length)
-        )
-    )
-
-    return "🟪" * count + "⬜" * (length - count)
-
-
-# ============================================================
-# СОЦИАЛЬНЫЙ ПОРТРЕТ
-# ============================================================
-
-QUALITIES = {
-    "kind": "💜 Доброта",
-    "fun": "😂 Юмор",
-    "smart": "🧠 Ум",
-    "beauty": "🌹 Красота",
-    "strong": "💪 Сила",
-    "honest": "💎 Искренность",
-    "reliable": "🤝 Надёжность",
-    "charm": "🔥 Харизма",
-    "creative": "🎨 Творчество",
-    "positive": "☀️ Позитив",
-    "care": "🛡 Заботливость",
-    "energy": "⚡ Энергичность",
-    "brave": "🦁 Смелость",
-    "mystery": "🌙 Загадочность",
-    "loyal": "🫶 Верность",
-    "ambition": "🎯 Целеустремлённость"
-}
-
-CATEGORIES = {
-    "question": "❓ Вопрос",
-    "secret": "🤫 Секрет",
-    "love": "💜 Признание",
-    "opinion": "💬 Мнение",
-    "thanks": "🙏 Благодарность",
-    "memory": "🌟 Воспоминание",
-    "compliment": "🌹 Комплимент"
-}
-
-COMPLIMENTS = [
-    "💜 Ты замечательный человек!",
-    "🌹 У тебя невероятная улыбка!",
-    "☀️ Ты делаешь этот мир ярче!",
-    "🤗 С тобой очень приятно общаться!",
-    "💎 Я ценю твою искренность!",
-    "🔥 У тебя потрясающая харизма!",
-    "🌟 Ты вдохновляешь других!",
-    "🫶 Спасибо, что ты есть!",
-    "🌈 Ты заслуживаешь самого лучшего!",
-    "😊 Ты умеешь поднимать настроение!",
-    "💫 У тебя точно всё получится!",
-    "🤝 На тебя можно положиться!"
-]
-
-ACHIEVEMENTS = [
-    (1, "🌱 Первый друг"),
-    (3, "✨ Знакомый всем"),
-    (5, "🌟 В центре внимания"),
-    (10, "💜 Популярный"),
-    (20, "🔥 Звезда компании"),
-    (35, "💎 Коллекционер знакомств"),
-    (50, "👑 Лидер"),
-    (100, "🚀 Инфлюенсер"),
-    (250, "🌈 Создатель сообщества"),
-    (500, "🏆 Знаменитость"),
-    (1000, "⚡ Легенда"),
-    (5000, "🌍 Амбассадор")
-]
-
-SHARE_TEXTS = {
-    "m": (
-        "💜 Напиши мне то, что давно хотел сказать.\n"
-        "Я не увижу твоё имя.\n\n"
-        "👇 Оставить анонимное послание"
-    ),
-    "p": (
-        "🪞 Каким человеком ты меня считаешь?\n"
-        "Выбери три моих качества!\n\n"
-        "👇 Оставить мнение"
-    ),
-    "c": (
-        "🌹 Хочешь поднять мне настроение?\n"
-        "Оставь анонимный комплимент!\n\n"
-        "👇 Отправить"
-    ),
-    "u": (
-        "💜 Моя персональная страница.\n"
-        "Задай мне вопрос или оставь своё мнение!"
-    )
-}
-
-
-# ============================================================
-# БАЗА ДАННЫХ
-# ============================================================
-
-db = sqlite3.connect(
-    DB_PATH,
-    timeout=15,
-    isolation_level=None
-)
-
-db.row_factory = sqlite3.Row
-
-db.execute("PRAGMA journal_mode=WAL")
-db.execute("PRAGMA synchronous=NORMAL")
-db.execute("PRAGMA foreign_keys=ON")
-db.execute("PRAGMA busy_timeout=5000")
-db.execute("PRAGMA cache_size=-8192")
-
-
-def sql(query, args=()):
-    return db.execute(query, args)
-
-
-def row(query, args=()):
-    return sql(query, args).fetchone()
-
-
-def rows(query, args=()):
-    return sql(query, args).fetchall()
-
-
-def val(query, args=()):
-    result = row(query, args)
-
-    if not result:
-        return 0
-
-    return result[0] if result[0] is not None else 0
-
-
-@contextmanager
-def transaction():
-    db.execute("BEGIN IMMEDIATE")
-
-    try:
-        yield
-
-    except BaseException:
-        db.execute("ROLLBACK")
-        raise
-
-    else:
-        db.execute("COMMIT")
-
-
-def init_db():
-    db.executescript("""
-    CREATE TABLE IF NOT EXISTS ot_users(
-        id INTEGER PRIMARY KEY,
-        name TEXT NOT NULL,
-        token TEXT UNIQUE NOT NULL,
-        referrer INTEGER,
-        active INTEGER NOT NULL DEFAULT 0,
-        published INTEGER NOT NULL DEFAULT 0,
-        notifications INTEGER NOT NULL DEFAULT 1,
-        messages_enabled INTEGER NOT NULL DEFAULT 1,
-        votes_enabled INTEGER NOT NULL DEFAULT 1,
-        blocked INTEGER NOT NULL DEFAULT 0,
-        created INTEGER NOT NULL,
-        seen INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS ot_messages(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        sender INTEGER NOT NULL,
-        receiver INTEGER NOT NULL,
-        category TEXT NOT NULL,
-        body TEXT NOT NULL,
-        reply TEXT,
-        is_read INTEGER NOT NULL DEFAULT 0,
-        deleted INTEGER NOT NULL DEFAULT 0,
-        created INTEGER NOT NULL,
-        replied INTEGER
-    );
-
-    CREATE TABLE IF NOT EXISTS ot_votes(
-        owner INTEGER NOT NULL,
-        voter INTEGER NOT NULL,
-        choices TEXT NOT NULL,
-        created INTEGER NOT NULL,
-        PRIMARY KEY(owner,voter)
-    );
-
-    CREATE TABLE IF NOT EXISTS ot_visits(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        owner INTEGER NOT NULL,
-        visitor INTEGER NOT NULL,
-        kind TEXT NOT NULL,
-        day TEXT NOT NULL,
-        created INTEGER NOT NULL,
-        UNIQUE(owner,visitor,kind,day)
-    );
-
-    CREATE TABLE IF NOT EXISTS ot_states(
-        uid INTEGER PRIMARY KEY,
-        state TEXT NOT NULL,
-        data TEXT NOT NULL,
-        updated INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS ot_blocks(
-        owner INTEGER NOT NULL,
-        blocked INTEGER NOT NULL,
-        created INTEGER NOT NULL,
-        PRIMARY KEY(owner,blocked)
-    );
-
-    CREATE TABLE IF NOT EXISTS ot_reports(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        reporter INTEGER NOT NULL,
-        message_id INTEGER NOT NULL,
-        status TEXT NOT NULL DEFAULT 'new',
-        created INTEGER NOT NULL,
-        UNIQUE(reporter,message_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS ot_rewards(
-        uid INTEGER NOT NULL,
-        code TEXT NOT NULL,
-        created INTEGER NOT NULL,
-        PRIMARY KEY(uid,code)
-    );
-
-    CREATE TABLE IF NOT EXISTS ot_settings(
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS ot_actions(
-        uid INTEGER NOT NULL,
-        kind TEXT NOT NULL,
-        created INTEGER NOT NULL,
-        PRIMARY KEY(uid,kind)
-    );
-
-    CREATE INDEX IF NOT EXISTS ot_msg_receiver
-    ON ot_messages(receiver,deleted,id);
-
-    CREATE INDEX IF NOT EXISTS ot_msg_sender
-    ON ot_messages(sender,created);
-
-    CREATE INDEX IF NOT EXISTS ot_user_ref
-    ON ot_users(referrer,active);
-
-    CREATE INDEX IF NOT EXISTS ot_user_seen
-    ON ot_users(seen);
-
-    CREATE INDEX IF NOT EXISTS ot_visit_owner
-    ON ot_visits(owner,created);
-
-    CREATE INDEX IF NOT EXISTS ot_report_status
-    ON ot_reports(status,created);
-    """)
-
-    log.info("База данных Откровенно подготовлена")
-
-
-init_db()
-
-
-# ============================================================
-# РАБОТА С БАЗОЙ
-# ============================================================
-
-def user(uid):
-    return row(
-        "SELECT * FROM ot_users WHERE id=?",
-        (uid,)
-    )
-
-
-def public_user(token):
-    return row("""
-        SELECT * FROM ot_users
-        WHERE token=?
-        AND published=1
-        AND blocked=0
-    """, (token,))
-
-
-def setting(key, default=""):
-    item = row("""
-        SELECT value FROM ot_settings
-        WHERE key=?
-    """, (key,))
-
-    return item["value"] if item else default
-
-
-def save(key, value):
-    sql("""
-        INSERT INTO ot_settings(key,value)
-        VALUES(?,?)
-        ON CONFLICT(key)
-        DO UPDATE SET value=excluded.value
-    """, (key, str(value)))
-
-
-def register(tg_user, referrer=None):
-    uid = tg_user.id
-
-    existing = user(uid)
-
-    if existing:
-        sql("""
-            UPDATE ot_users
-            SET seen=?
-            WHERE id=?
-        """, (ts(), uid))
-
+def is_premium(user: dict[str, Any] | None) -> bool:
+    if not user:
         return False
-
-    if referrer == uid:
-        referrer = None
-
-    if referrer:
-        parent = user(referrer)
-
-        if not parent or parent["blocked"]:
-            referrer = None
-
-    sql("""
-        INSERT INTO ot_users(
-            id,name,token,referrer,created,seen
-        ) VALUES(?,?,?,?,?,?)
-    """, (
-        uid,
-        tg_user.first_name[:50],
-        make_token(),
-        referrer,
-        ts(),
-        ts()
-    ))
-
-    return True
+    return int(user.get("premium_until") or 0) > now_ts()
 
 
-def set_state(uid, name, data=None):
-    sql("""
-        INSERT INTO ot_states(
-            uid,state,data,updated
-        ) VALUES(?,?,?,?)
-        ON CONFLICT(uid)
-        DO UPDATE SET
-            state=excluded.state,
-            data=excluded.data,
-            updated=excluded.updated
-    """, (
-        uid,
-        name,
-        json.dumps(data or {}),
-        ts()
-    ))
+def set_state(uid: int, name: str, data: dict[str, Any] | None = None) -> None:
+    STATE[uid] = {"name": name, "data": data or {}}
 
 
-def get_state(uid):
-    item = row("""
-        SELECT * FROM ot_states
-        WHERE uid=? AND updated>?
-    """, (uid, ts() - 3600))
-
-    if not item:
+def get_state(uid: int) -> tuple[str, dict[str, Any]]:
+    st = STATE.get(uid)
+    if not st:
         return "", {}
+    return st.get("name", ""), st.get("data", {})
 
-    return item["state"], json.loads(item["data"])
+
+def clear_state(uid: int) -> None:
+    STATE.pop(uid, None)
 
 
-def clear_state(uid):
-    sql(
-        "DELETE FROM ot_states WHERE uid=?",
-        (uid,)
+def make_bot_link(payload: str) -> str:
+    uname = BOT_USERNAME or "bot"
+    return f"https://t.me/{uname}?start={payload}"
+
+
+def make_slug() -> str:
+    return secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:8].lower()
+
+
+# ---------------------------------------------------------------------------
+# База данных SQLite + безопасная миграция со старых таблиц
+# ---------------------------------------------------------------------------
+
+class Database:
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = threading.RLock()
+        self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=30)
+        self.conn.row_factory = sqlite3.Row
+        with self.lock:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA foreign_keys=ON")
+        self._init_schema()
+        self._migrate_legacy_tables()
+
+    def _table_cols(self, table: str) -> set[str]:
+        rows = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return {str(r["name"]) for r in rows}
+
+    def _table_exists(self, table: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        return row is not None
+
+    def _init_schema(self) -> None:
+        with self.lock:
+            self.conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS ot2_users (
+                    uid INTEGER PRIMARY KEY,
+                    username TEXT DEFAULT '',
+                    first_name TEXT DEFAULT '',
+                    slug TEXT UNIQUE,
+                    bio TEXT DEFAULT '',
+                    coins INTEGER DEFAULT 50,
+                    premium_until INTEGER DEFAULT 0,
+                    ref_by INTEGER DEFAULT 0,
+                    refs_count INTEGER DEFAULT 0,
+                    msgs_today INTEGER DEFAULT 0,
+                    msgs_day TEXT DEFAULT '',
+                    total_received INTEGER DEFAULT 0,
+                    total_sent INTEGER DEFAULT 0,
+                    likes_received INTEGER DEFAULT 0,
+                    allow_anon INTEGER DEFAULT 1,
+                    public_profile INTEGER DEFAULT 1,
+                    notify_new INTEGER DEFAULT 1,
+                    banned INTEGER DEFAULT 0,
+                    created INTEGER DEFAULT 0,
+                    last_seen INTEGER DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS ot2_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    to_uid INTEGER NOT NULL,
+                    from_uid INTEGER DEFAULT 0,
+                    text TEXT NOT NULL,
+                    reply_text TEXT DEFAULT '',
+                    is_read INTEGER DEFAULT 0,
+                    is_liked INTEGER DEFAULT 0,
+                    is_compliment INTEGER DEFAULT 0,
+                    kind TEXT DEFAULT 'anon',
+                    created INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ot2_msg_to ON ot2_messages(to_uid, id DESC);
+
+                CREATE TABLE IF NOT EXISTS ot2_votes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    uid INTEGER NOT NULL,
+                    voter_uid INTEGER NOT NULL,
+                    trait TEXT NOT NULL,
+                    created INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ot2_votes_uid ON ot2_votes(uid, trait);
+
+                CREATE TABLE IF NOT EXISTS ot_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS ot_menu_media (
+                    menu_key TEXT PRIMARY KEY,
+                    file_id TEXT NOT NULL,
+                    updated INTEGER DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS ot2_payments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    label TEXT UNIQUE NOT NULL,
+                    uid INTEGER NOT NULL,
+                    product_type TEXT NOT NULL,
+                    product_amount INTEGER NOT NULL,
+                    price_rub INTEGER NOT NULL,
+                    status TEXT DEFAULT 'pending',
+                    operation_id TEXT UNIQUE,
+                    paid_amount REAL DEFAULT 0,
+                    created INTEGER NOT NULL,
+                    paid_at INTEGER DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_pay_status ON ot2_payments(status, created);
+                """
+            )
+            self.conn.commit()
+
+    def _pick(self, row: dict[str, Any], candidates: tuple[str, ...], default: Any = None) -> Any:
+        for k in candidates:
+            if k in row and row[k] is not None:
+                return row[k]
+        return default
+
+    def _migrate_legacy_tables(self) -> None:
+        """Мягкий перенос данных из старых ot_users/ot_messages/ot_votes, если ot2_* пустые."""
+        with self.lock:
+            try:
+                cnt_users = int(self.conn.execute("SELECT COUNT(*) FROM ot2_users").fetchone()[0])
+                if cnt_users == 0 and self._table_exists("ot_users"):
+                    old_rows = self.conn.execute("SELECT * FROM ot_users").fetchall()
+                    migrated_u = 0
+                    for r in old_rows:
+                        d = dict(r)
+                        uid = self._pick(d, ("uid", "user_id", "tg_id", "id"))
+                        if not uid:
+                            continue
+                        slug_raw = str(self._pick(d, ("slug", "link_code", "code"), "") or "").strip().lower()
+                        slug = slug_raw if slug_raw else make_slug()
+                        while self.conn.execute("SELECT 1 FROM ot2_users WHERE slug=?", (slug,)).fetchone():
+                            slug = make_slug()
+
+                        self.conn.execute(
+                            """
+                            INSERT OR IGNORE INTO ot2_users (
+                                uid, username, first_name, slug, bio, coins, premium_until,
+                                ref_by, refs_count, total_received, total_sent, likes_received,
+                                allow_anon, public_profile, notify_new, banned, created, last_seen
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                int(uid),
+                                str(self._pick(d, ("username",), "") or ""),
+                                str(self._pick(d, ("first_name", "name", "full_name"), "Пользователь") or "Пользователь"),
+                                slug,
+                                str(self._pick(d, ("bio", "about"), "") or ""),
+                                int(self._pick(d, ("coins", "balance", "bonus"), 50) or 0),
+                                int(self._pick(d, ("premium_until", "prem_until"), 0) or 0),
+                                int(self._pick(d, ("ref_by", "referrer_id"), 0) or 0),
+                                int(self._pick(d, ("refs_count", "referrals"), 0) or 0),
+                                int(self._pick(d, ("total_received", "received_count"), 0) or 0),
+                                int(self._pick(d, ("total_sent", "sent_count"), 0) or 0),
+                                int(self._pick(d, ("likes_received", "likes"), 0) or 0),
+                                int(self._pick(d, ("allow_anon",), 1) or 0),
+                                int(self._pick(d, ("public_profile", "is_public"), 1) or 0),
+                                int(self._pick(d, ("notify_new", "notify"), 1) or 0),
+                                int(self._pick(d, ("banned", "is_banned"), 0) or 0),
+                                int(self._pick(d, ("created", "created_at", "joined"), now_ts()) or now_ts()),
+                                int(self._pick(d, ("last_seen", "updated"), now_ts()) or now_ts()),
+                            ),
+                        )
+                        migrated_u += 1
+                    self.conn.commit()
+                    if migrated_u:
+                        log.info("Migrated %d users from legacy ot_users -> ot2_users", migrated_u)
+            except Exception as e:
+                log.warning("Legacy ot_users migration skipped: %s", e)
+
+            try:
+                cnt_msgs = int(self.conn.execute("SELECT COUNT(*) FROM ot2_messages").fetchone()[0])
+                if cnt_msgs == 0 and self._table_exists("ot_messages"):
+                    old_rows = self.conn.execute("SELECT * FROM ot_messages").fetchall()
+                    migrated_m = 0
+                    for r in old_rows:
+                        d = dict(r)
+                        to_uid = self._pick(d, ("to_uid", "to_id", "receiver_id", "recipient_id", "target_uid", "target_id", "uid"))
+                        txt = self._pick(d, ("text", "message", "body", "content"))
+                        if not to_uid or not txt:
+                            continue
+                        from_uid = int(self._pick(d, ("from_uid", "from_id", "sender_uid", "sender_id", "author_uid"), 0) or 0)
+                        created = int(self._pick(d, ("created", "created_at", "ts", "date"), now_ts()) or now_ts())
+                        self.conn.execute(
+                            """
+                            INSERT INTO ot2_messages (to_uid, from_uid, text, reply_text, is_read, is_liked, is_compliment, kind, created)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                int(to_uid),
+                                from_uid,
+                                str(txt),
+                                str(self._pick(d, ("reply_text", "reply"), "") or ""),
+                                int(self._pick(d, ("is_read", "read"), 0) or 0),
+                                int(self._pick(d, ("is_liked", "liked"), 0) or 0),
+                                int(self._pick(d, ("is_compliment",), 0) or 0),
+                                str(self._pick(d, ("kind", "type"), "anon") or "anon"),
+                                created,
+                            ),
+                        )
+                        migrated_m += 1
+                    self.conn.commit()
+                    if migrated_m:
+                        log.info("Migrated %d messages from legacy ot_messages -> ot2_messages", migrated_m)
+            except Exception as e:
+                log.warning("Legacy ot_messages migration skipped: %s", e)
+
+    def _row_to_dict(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
+        return dict(row) if row is not None else None
+
+    def ensure_user(
+        self,
+        uid: int,
+        username: str | None = None,
+        first_name: str | None = None,
+        ref_by: int = 0,
+    ) -> tuple[dict[str, Any], bool]:
+        ts = now_ts()
+        uname = (username or "").lstrip("@")
+        fname = (first_name or "Пользователь").strip()[:64]
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM ot2_users WHERE uid=?", (uid,)).fetchone()
+            if row is not None:
+                self.conn.execute(
+                    "UPDATE ot2_users SET username=?, first_name=?, last_seen=? WHERE uid=?",
+                    (uname, fname, ts, uid),
+                )
+                self.conn.commit()
+                updated = self.conn.execute("SELECT * FROM ot2_users WHERE uid=?", (uid,)).fetchone()
+                return dict(updated), False
+
+            slug = make_slug()
+            while self.conn.execute("SELECT 1 FROM ot2_users WHERE slug=?", (slug,)).fetchone():
+                slug = make_slug()
+
+            valid_ref = 0
+            start_coins = 50
+            if ref_by and ref_by != uid:
+                ref_row = self.conn.execute("SELECT uid FROM ot2_users WHERE uid=?", (ref_by,)).fetchone()
+                if ref_row:
+                    valid_ref = ref_by
+                    start_coins += 25
+                    self.conn.execute(
+                        "UPDATE ot2_users SET coins = coins + 50, refs_count = refs_count + 1 WHERE uid=?",
+                        (valid_ref,),
+                    )
+
+            self.conn.execute(
+                """
+                INSERT INTO ot2_users (
+                    uid, username, first_name, slug, coins, ref_by,
+                    msgs_day, created, last_seen
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (uid, uname, fname, slug, start_coins, valid_ref, today_str(), ts, ts),
+            )
+            self.conn.commit()
+            created = self.conn.execute("SELECT * FROM ot2_users WHERE uid=?", (uid,)).fetchone()
+            return dict(created), True
+
+    def get_user(self, uid: int) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM ot2_users WHERE uid=?", (uid,)).fetchone()
+            return self._row_to_dict(row)
+
+    def get_user_by_slug(self, slug: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM ot2_users WHERE slug=?", (slug.lower(),)).fetchone()
+            return self._row_to_dict(row)
+
+    def resolve_target(self, payload: str) -> dict[str, Any] | None:
+        p = payload.strip()
+        if p.isdigit():
+            return self.get_user(int(p))
+        return self.get_user_by_slug(p)
+
+    def update_slug(self, uid: int, new_slug: str) -> tuple[bool, str]:
+        cleaned = re.sub(r"[^a-zA-Z0-9_]", "", new_slug).lower()
+        if not (3 <= len(cleaned) <= 24):
+            return False, "Ссылка должна содержать от 3 до 24 латинских букв/цифр."
+        with self.lock:
+            exists = self.conn.execute(
+                "SELECT uid FROM ot2_users WHERE slug=? AND uid<>?", (cleaned, uid)
+            ).fetchone()
+            if exists:
+                return False, "Этот адрес уже занят другим пользователем."
+            self.conn.execute("UPDATE ot2_users SET slug=? WHERE uid=?", (cleaned, uid))
+            self.conn.commit()
+            return True, cleaned
+
+    def set_bio(self, uid: int, bio: str) -> None:
+        with self.lock:
+            self.conn.execute("UPDATE ot2_users SET bio=? WHERE uid=?", (bio[:220], uid))
+            self.conn.commit()
+
+    def toggle_user_flag(self, uid: int, field: str) -> int:
+        if field not in ("allow_anon", "public_profile", "notify_new"):
+            return 0
+        with self.lock:
+            row = self.conn.execute(f"SELECT {field} FROM ot2_users WHERE uid=?", (uid,)).fetchone()
+            cur = int(row[0]) if row else 1
+            nxt = 0 if cur else 1
+            self.conn.execute(f"UPDATE ot2_users SET {field}=? WHERE uid=?", (nxt, uid))
+            self.conn.commit()
+            return nxt
+
+    def add_coins(self, uid: int, amount: int) -> int:
+        with self.lock:
+            self.conn.execute("UPDATE ot2_users SET coins = MAX(0, coins + ?) WHERE uid=?", (amount, uid))
+            self.conn.commit()
+            row = self.conn.execute("SELECT coins FROM ot2_users WHERE uid=?", (uid,)).fetchone()
+            return int(row[0]) if row else 0
+
+    def spend_coins(self, uid: int, amount: int) -> bool:
+        with self.lock:
+            cur = self.conn.execute(
+                "UPDATE ot2_users SET coins = coins - ? WHERE uid=? AND coins >= ?",
+                (amount, uid, amount),
+            )
+            self.conn.commit()
+            return cur.rowcount == 1
+
+    def grant_premium(self, uid: int, days: int) -> int:
+        ts = now_ts()
+        with self.lock:
+            row = self.conn.execute("SELECT premium_until FROM ot2_users WHERE uid=?", (uid,)).fetchone()
+            base = max(ts, int(row[0]) if row else 0)
+            new_until = base + days * 86400
+            self.conn.execute("UPDATE ot2_users SET premium_until=? WHERE uid=?", (new_until, uid))
+            self.conn.commit()
+            return new_until
+
+    def check_and_inc_daily_limit(self, uid: int, limit: int) -> tuple[bool, int]:
+        day = today_str()
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT msgs_today, msgs_day, premium_until FROM ot2_users WHERE uid=?", (uid,)
+            ).fetchone()
+            if not row:
+                return False, 0
+            if int(row["premium_until"] or 0) > now_ts():
+                self.conn.execute(
+                    "UPDATE ot2_users SET msgs_today = CASE WHEN msgs_day=? THEN msgs_today+1 ELSE 1 END, msgs_day=? WHERE uid=?",
+                    (day, day, uid),
+                )
+                self.conn.commit()
+                return True, 9999
+            count = int(row["msgs_today"] or 0) if row["msgs_day"] == day else 0
+            if count >= limit:
+                return False, 0
+            self.conn.execute(
+                "UPDATE ot2_users SET msgs_today=?, msgs_day=? WHERE uid=?",
+                (count + 1, day, uid),
+            )
+            self.conn.commit()
+            return True, limit - (count + 1)
+
+    def create_message(
+        self, to_uid: int, from_uid: int, text: str, kind: str = "anon", is_compliment: int = 0
+    ) -> int:
+        ts = now_ts()
+        with self.lock:
+            cur = self.conn.execute(
+                """
+                INSERT INTO ot2_messages (to_uid, from_uid, text, kind, is_compliment, created)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (to_uid, from_uid, text, kind, is_compliment, ts),
+            )
+            self.conn.execute("UPDATE ot2_users SET total_received = total_received + 1 WHERE uid=?", (to_uid,))
+            if from_uid:
+                self.conn.execute("UPDATE ot2_users SET total_sent = total_sent + 1 WHERE uid=?", (from_uid,))
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def get_inbox(self, uid: int, page: int = 0, per_page: int = 6) -> tuple[list[dict[str, Any]], int, int]:
+        offset = page * per_page
+        with self.lock:
+            total = int(
+                self.conn.execute("SELECT COUNT(*) FROM ot2_messages WHERE to_uid=?", (uid,)).fetchone()[0]
+            )
+            unread = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM ot2_messages WHERE to_uid=? AND is_read=0", (uid,)
+                ).fetchone()[0]
+            )
+            rows = self.conn.execute(
+                "SELECT * FROM ot2_messages WHERE to_uid=? ORDER BY id DESC LIMIT ? OFFSET ?",
+                (uid, per_page, offset),
+            ).fetchall()
+            return [dict(r) for r in rows], total, unread
+
+    def count_unread(self, uid: int) -> int:
+        with self.lock:
+            return int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM ot2_messages WHERE to_uid=? AND is_read=0", (uid,)
+                ).fetchone()[0]
+            )
+
+    def get_message(self, msg_id: int) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM ot2_messages WHERE id=?", (msg_id,)).fetchone()
+            return self._row_to_dict(row)
+
+    def mark_read(self, msg_id: int, uid: int) -> None:
+        with self.lock:
+            self.conn.execute("UPDATE ot2_messages SET is_read=1 WHERE id=? AND to_uid=?", (msg_id, uid))
+            self.conn.commit()
+
+    def toggle_like(self, msg_id: int, uid: int) -> tuple[bool, int]:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT is_liked, to_uid FROM ot2_messages WHERE id=? AND to_uid=?", (msg_id, uid)
+            ).fetchone()
+            if not row:
+                return False, 0
+            nxt = 0 if row["is_liked"] else 1
+            delta = 1 if nxt else -1
+            self.conn.execute("UPDATE ot2_messages SET is_liked=? WHERE id=?", (nxt, msg_id))
+            self.conn.execute(
+                "UPDATE ot2_users SET likes_received = MAX(0, likes_received + ?) WHERE uid=?",
+                (delta, uid),
+            )
+            self.conn.commit()
+            return True, nxt
+
+    def set_reply(self, msg_id: int, uid: int, reply_text: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "UPDATE ot2_messages SET reply_text=?, is_read=1 WHERE id=? AND to_uid=?",
+                (reply_text, msg_id, uid),
+            )
+            self.conn.commit()
+
+    def delete_message(self, msg_id: int, uid: int) -> bool:
+        with self.lock:
+            cur = self.conn.execute("DELETE FROM ot2_messages WHERE id=? AND to_uid=?", (msg_id, uid))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def get_liked_messages(self, uid: int, limit: int = 8) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM ot2_messages WHERE to_uid=? AND is_liked=1 ORDER BY id DESC LIMIT ?",
+                (uid, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def add_vote(self, uid: int, voter_uid: int, trait: str) -> tuple[bool, str]:
+        ts = now_ts()
+        with self.lock:
+            recent = self.conn.execute(
+                "SELECT 1 FROM ot2_votes WHERE uid=? AND voter_uid=? AND created > ?",
+                (uid, voter_uid, ts - 86400),
+            ).fetchone()
+            if recent:
+                return False, "Вы уже голосовали за этого человека за последние 24 часа."
+            self.conn.execute(
+                "INSERT INTO ot2_votes (uid, voter_uid, trait, created) VALUES (?, ?, ?, ?)",
+                (uid, voter_uid, trait, ts),
+            )
+            self.conn.commit()
+            return True, "Голос учтён!"
+
+    def get_portrait(self, uid: int) -> dict[str, int]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT trait, COUNT(*) AS cnt FROM ot2_votes WHERE uid=? GROUP BY trait",
+                (uid,),
+            ).fetchall()
+            return {r["trait"]: int(r["cnt"]) for r in rows}
+
+    def get_public_profiles(self, exclude_uid: int, page: int = 0, per_page: int = 5) -> tuple[list[dict[str, Any]], int]:
+        offset = page * per_page
+        with self.lock:
+            total = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM ot2_users WHERE public_profile=1 AND banned=0 AND uid<>?",
+                    (exclude_uid,),
+                ).fetchone()[0]
+            )
+            rows = self.conn.execute(
+                """
+                SELECT * FROM ot2_users
+                WHERE public_profile=1 AND banned=0 AND uid<>?
+                ORDER BY last_seen DESC
+                LIMIT ? OFFSET ?
+                """,
+                (exclude_uid, per_page, offset),
+            ).fetchall()
+            return [dict(r) for r in rows], total
+
+    def get_random_target(self, exclude_uid: int) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.conn.execute(
+                """
+                SELECT * FROM ot2_users
+                WHERE allow_anon=1 AND banned=0 AND uid<>?
+                ORDER BY RANDOM() LIMIT 1
+                """,
+                (exclude_uid,),
+            ).fetchone()
+            return self._row_to_dict(row)
+
+    # --- Settings & Media ---
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self.lock:
+            row = self.conn.execute("SELECT value FROM ot_settings WHERE key=?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO ot_settings(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+            self.conn.commit()
+
+    def get_menu_media(self, menu_key: str) -> str | None:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT file_id FROM ot_menu_media WHERE menu_key=?", (menu_key,)
+            ).fetchone()
+            return str(row["file_id"]) if row else None
+
+    def set_menu_media(self, menu_key: str, file_id: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO ot_menu_media(menu_key, file_id, updated) VALUES (?, ?, ?) "
+                "ON CONFLICT(menu_key) DO UPDATE SET file_id=excluded.file_id, updated=excluded.updated",
+                (menu_key, file_id, now_ts()),
+            )
+            self.conn.commit()
+
+    def del_menu_media(self, menu_key: str) -> None:
+        with self.lock:
+            self.conn.execute("DELETE FROM ot_menu_media WHERE menu_key=?", (menu_key,))
+            self.conn.commit()
+
+    def list_menu_media_keys(self) -> set[str]:
+        with self.lock:
+            rows = self.conn.execute("SELECT menu_key FROM ot_menu_media").fetchall()
+            return {str(r["menu_key"]) for r in rows}
+
+    # --- Payments ---
+
+    def create_payment_order(
+        self, uid: int, product_type: str, product_amount: int, price_rub: int
+    ) -> dict[str, Any]:
+        label = f"ot_{uid}_{secrets.token_hex(5)}"
+        ts = now_ts()
+        with self.lock:
+            cur = self.conn.execute(
+                """
+                INSERT INTO ot2_payments (label, uid, product_type, product_amount, price_rub, status, created)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (label, uid, product_type, product_amount, price_rub, ts),
+            )
+            self.conn.commit()
+            row = self.conn.execute("SELECT * FROM ot2_payments WHERE id=?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def get_payment(self, order_id: int) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM ot2_payments WHERE id=?", (order_id,)).fetchone()
+            return self._row_to_dict(row)
+
+    def get_payment_by_label(self, label: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM ot2_payments WHERE label=?", (label,)).fetchone()
+            return self._row_to_dict(row)
+
+    def get_pending_payments(self, since_ts: int = 0) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM ot2_payments WHERE status='pending' AND created >= ? ORDER BY id DESC",
+                (since_ts,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def complete_payment_atomic(
+        self, order_id: int, operation_id: str, paid_amount: float
+    ) -> dict[str, Any] | None:
+        ts = now_ts()
+        with self.lock:
+            if operation_id:
+                dup = self.conn.execute(
+                    "SELECT id FROM ot2_payments WHERE operation_id=?", (operation_id,)
+                ).fetchone()
+                if dup:
+                    return None
+            cur = self.conn.execute(
+                """
+                UPDATE ot2_payments
+                SET status='paid', operation_id=?, paid_amount=?, paid_at=?
+                WHERE id=? AND status='pending'
+                """,
+                (operation_id or None, paid_amount, ts, order_id),
+            )
+            if cur.rowcount != 1:
+                self.conn.rollback()
+                return None
+
+            order = dict(
+                self.conn.execute("SELECT * FROM ot2_payments WHERE id=?", (order_id,)).fetchone()
+            )
+            uid = int(order["uid"])
+            ptype = order["product_type"]
+            pamount = int(order["product_amount"])
+
+            if ptype == "premium":
+                row = self.conn.execute("SELECT premium_until FROM ot2_users WHERE uid=?", (uid,)).fetchone()
+                base = max(ts, int(row[0]) if row else 0)
+                self.conn.execute(
+                    "UPDATE ot2_users SET premium_until=? WHERE uid=?",
+                    (base + pamount * 86400, uid),
+                )
+            elif ptype == "coins":
+                self.conn.execute("UPDATE ot2_users SET coins = coins + ? WHERE uid=?", (pamount, uid))
+
+            self.conn.commit()
+            return order
+
+    # --- Admin & Backup ---
+
+    def get_all_user_ids(self) -> list[int]:
+        with self.lock:
+            rows = self.conn.execute("SELECT uid FROM ot2_users WHERE banned=0").fetchall()
+            return [int(r[0]) for r in rows]
+
+    def get_admin_stats(self) -> dict[str, Any]:
+        ts_24h = now_ts() - 86400
+        with self.lock:
+            users_total = int(self.conn.execute("SELECT COUNT(*) FROM ot2_users").fetchone()[0])
+            users_24h = int(
+                self.conn.execute("SELECT COUNT(*) FROM ot2_users WHERE last_seen>=?", (ts_24h,)).fetchone()[0]
+            )
+            prem_active = int(
+                self.conn.execute("SELECT COUNT(*) FROM ot2_users WHERE premium_until>?", (now_ts(),)).fetchone()[0]
+            )
+            msgs_total = int(self.conn.execute("SELECT COUNT(*) FROM ot2_messages").fetchone()[0])
+            msgs_24h = int(
+                self.conn.execute("SELECT COUNT(*) FROM ot2_messages WHERE created>=?", (ts_24h,)).fetchone()[0]
+            )
+            paid_cnt = int(
+                self.conn.execute("SELECT COUNT(*) FROM ot2_payments WHERE status='paid'").fetchone()[0]
+            )
+            paid_sum = float(
+                self.conn.execute(
+                    "SELECT COALESCE(SUM(price_rub), 0) FROM ot2_payments WHERE status='paid'"
+                ).fetchone()[0]
+            )
+            pending_cnt = int(
+                self.conn.execute("SELECT COUNT(*) FROM ot2_payments WHERE status='pending'").fetchone()[0]
+            )
+            return {
+                "users_total": users_total,
+                "users_24h": users_24h,
+                "prem_active": prem_active,
+                "msgs_total": msgs_total,
+                "msgs_24h": msgs_24h,
+                "paid_cnt": paid_cnt,
+                "paid_sum": paid_sum,
+                "pending_cnt": pending_cnt,
+            }
+
+    def backup_to(self, dest_dir: Path, keep_days: int) -> Path:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+        dest_path = dest_dir / fname
+        with self.lock:
+            dst = sqlite3.connect(str(dest_path))
+            try:
+                self.conn.backup(dst)
+            finally:
+                dst.close()
+        cutoff = now_ts() - keep_days * 86400
+        for p in dest_dir.glob("backup_*.db"):
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except OSError:
+                pass
+        return dest_path
+
+
+DB = Database(CFG.db_path)
+
+
+# ---------------------------------------------------------------------------
+# Сервис ЮMoney (QuickPay + API + OAuth2)
+# ---------------------------------------------------------------------------
+
+class YooMoneyService:
+    def get_token(self) -> str:
+        raw = DB.get_setting("ym_token", "") or CFG.ym_token
+        raw = raw.strip()
+        if raw.lower().startswith("bearer "):
+            raw = raw[7:].strip()
+        return raw
+
+    def diagnose_token(self, token: str | None = None) -> tuple[bool, str]:
+        t = (token if token is not None else self.get_token()).strip()
+        if not t:
+            return False, "Токен не задан. Подключите его через кнопку «🔑 Подключить токен»."
+        if re.fullmatch(r"[0-9a-fA-F]{64}", t):
+            return (
+                False,
+                "Вставлен 64-символьный client_id или client_secret вместо OAuth access_token. "
+                "Пройдите мастер «🔑 Подключить токен».",
+            )
+        if "." not in t:
+            return (
+                False,
+                "Формат токена выглядит некорректно (обычно начинается с номера кошелька и содержит точку).",
+            )
+        return True, "OK"
+
+    def build_quickpay_url(self, price_rub: int, label: str, payment_type: str = "AC") -> str:
+        params = {
+            "receiver": CFG.ym_wallet,
+            "quickpay-form": "button",
+            "paymentType": payment_type,
+            "sum": str(price_rub),
+            "label": label,
+        }
+        return f"https://yoomoney.ru/quickpay/confirm?{urlencode(params)}"
+
+    async def create_oauth_url(
+        self, client_id: str, redirect_uri: str = DEFAULT_YM_REDIRECT_URI
+    ) -> tuple[bool, str]:
+        form = {
+            "client_id": client_id.strip(),
+            "response_type": "code",
+            "redirect_uri": redirect_uri.strip(),
+            "scope": "account-info operation-history operation-details",
+        }
+        timeout = aiohttp.ClientTimeout(total=15)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    "https://yoomoney.ru/oauth/authorize",
+                    data=form,
+                    allow_redirects=False,
+                ) as resp:
+                    loc = resp.headers.get("Location", "")
+                    body = await resp.text()
+                    status = resp.status
+        except Exception as e:
+            return False, f"Сетевая ошибка при запросе к ЮMoney: {e}"
+
+        if loc.startswith("/"):
+            loc = "https://yoomoney.ru" + loc
+
+        if loc and "error=" not in loc:
+            return True, loc
+
+        if "error=" in loc:
+            return False, f"ЮMoney отклонил запрос (ошибка в редиректе):\n{loc}"
+
+        if "invalid_request" in body:
+            return (
+                False,
+                "ЮMoney вернул invalid_request.\n"
+                "Проверьте, что:\n"
+                "1) Указан client_id (не client_secret);\n"
+                "2) Redirect URI буква в букву совпадает с настройками на yoomoney.ru/myservices.",
+            )
+
+        return False, f"Неожиданный ответ ЮMoney (HTTP {status})."
+
+    async def exchange_oauth_code(
+        self,
+        client_id: str,
+        code: str,
+        redirect_uri: str = DEFAULT_YM_REDIRECT_URI,
+        client_secret: str = "",
+    ) -> tuple[bool, str]:
+        form = {
+            "code": code.strip(),
+            "client_id": client_id.strip(),
+            "grant_type": "authorization_code",
+            "redirect_uri": redirect_uri.strip(),
+        }
+        if client_secret.strip():
+            form["client_secret"] = client_secret.strip()
+
+        timeout = aiohttp.ClientTimeout(total=15)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post("https://yoomoney.ru/oauth/token", data=form) as resp:
+                    raw = await resp.text()
+                    try:
+                        data = await resp.json(content_type=None)
+                    except Exception:
+                        data = {}
+        except Exception as e:
+            return False, f"Ошибка обмена code на токен: {e}"
+
+        if isinstance(data, dict) and data.get("access_token"):
+            return True, str(data["access_token"]).strip()
+
+        err = data.get("error", raw[:300]) if isinstance(data, dict) else raw[:300]
+        return False, f"ЮMoney не выдал access_token: {err}"
+
+    async def _api_post(self, endpoint: str, form: dict[str, Any] | None = None) -> dict[str, Any]:
+        token = self.get_token()
+        ok_fmt, diag = self.diagnose_token(token)
+        if not ok_fmt:
+            return {"ok": False, "status": 0, "error": diag}
+
+        headers = {"Authorization": f"Bearer {token}"}
+        timeout = aiohttp.ClientTimeout(total=15)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    f"https://yoomoney.ru/api/{endpoint}",
+                    headers=headers,
+                    data=form or {},
+                ) as resp:
+                    if resp.status == 401:
+                        return {
+                            "ok": False,
+                            "status": 401,
+                            "error": "HTTP 401 — access_token отклонён ЮMoney. Переподключите токен в админке.",
+                        }
+                    if resp.status >= 400:
+                        txt = await resp.text()
+                        return {"ok": False, "status": resp.status, "error": f"HTTP {resp.status}: {txt[:200]}"}
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, dict) and data.get("error"):
+                        return {"ok": False, "status": resp.status, "error": str(data["error"])}
+                    return {"ok": True, "status": resp.status, "data": data}
+        except Exception as e:
+            return {"ok": False, "status": -1, "error": f"Сетевая ошибка: {e}"}
+
+    async def account_info(self) -> dict[str, Any]:
+        res = await self._api_post("account-info")
+        if not res.get("ok"):
+            return res
+        d = res["data"]
+        return {
+            "ok": True,
+            "account": d.get("account", ""),
+            "balance": d.get("balance", 0),
+            "currency": d.get("currency", "643"),
+        }
+
+    async def operation_history(self, label: str = "", records: int = 30) -> dict[str, Any]:
+        form: dict[str, Any] = {
+            "type": "deposition",
+            "details": "true",
+            "records": str(records),
+        }
+        if label:
+            form["label"] = label
+        return await self._api_post("operation-history", form)
+
+    def _apply_operation_to_order(self, op: dict[str, Any]) -> dict[str, Any] | None:
+        if op.get("status") != "success":
+            return None
+        if op.get("direction") != "in":
+            return None
+        label = str(op.get("label") or "").strip()
+        if not label:
+            return None
+        order = DB.get_payment_by_label(label)
+        if not order or order["status"] != "pending":
+            return None
+        amount = float(op.get("amount") or 0)
+        if amount < float(order["price_rub"]) * 0.95:
+            return None
+        op_id = str(op.get("operation_id") or "").strip()
+        if not op_id:
+            return None
+        return DB.complete_payment_atomic(int(order["id"]), op_id, amount)
+
+    async def check_order(self, order_id: int) -> tuple[bool, str, dict[str, Any] | None]:
+        order = DB.get_payment(order_id)
+        if not order:
+            return False, "Заказ не найден.", None
+        if order["status"] == "paid":
+            return True, "Заказ уже оплачен и зачислен.", order
+
+        res = await self.operation_history(label=order["label"], records=10)
+        if not res.get("ok"):
+            return False, str(res.get("error", "Ошибка проверки ЮMoney")), None
+
+        ops = res["data"].get("operations", []) or []
+        for op in ops:
+            completed = self._apply_operation_to_order(op)
+            if completed:
+                return True, "Оплата подтверждена!", completed
+        return False, "Платёж ещё не поступил. Если вы только что оплатили — подождите 10–20 секунд и проверьте снова.", None
+
+    async def scan_recent_payments(self) -> tuple[list[dict[str, Any]], str]:
+        res = await self.operation_history(records=40)
+        if not res.get("ok"):
+            return [], str(res.get("error", "Ошибка ЮMoney"))
+        credited: list[dict[str, Any]] = []
+        for op in res["data"].get("operations", []) or []:
+            completed = self._apply_operation_to_order(op)
+            if completed:
+                credited.append(completed)
+        return credited, ""
+
+
+YM = YooMoneyService()
+
+
+# ---------------------------------------------------------------------------
+# Отрисовка экранов (с поддержкой картинок для каждого из 20 меню)
+# ---------------------------------------------------------------------------
+
+def kb(*rows: list[InlineKeyboardButton]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[r for r in rows if r])
+
+
+def btn(text: str, data: str = "", url: str = "") -> InlineKeyboardButton:
+    if url:
+        return InlineKeyboardButton(text=text, url=url)
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def home_btn() -> InlineKeyboardButton:
+    return btn("🏠 В меню", "scr:home")
+
+
+async def render_screen(
+    target: CallbackQuery | Message,
+    menu_key: str,
+    text: str,
+    markup: InlineKeyboardMarkup | None = None,
+    force_new: bool = False,
+) -> None:
+    file_id = DB.get_menu_media(menu_key)
+
+    if isinstance(target, CallbackQuery):
+        msg = target.message
+        if msg is None:
+            return
+        has_photo = bool(msg.photo)
+
+        if not force_new:
+            try:
+                if file_id and has_photo:
+                    await msg.edit_media(
+                        media=InputMediaPhoto(media=file_id, caption=text[:1000], parse_mode=ParseMode.HTML),
+                        reply_markup=markup,
+                    )
+                    return
+                if not file_id and not has_photo:
+                    await msg.edit_text(
+                        text=text[:4000],
+                        reply_markup=markup,
+                        disable_web_page_preview=True,
+                    )
+                    return
+            except TelegramBadRequest as e:
+                if "message is not modified" in str(e).lower():
+                    return
+
+        try:
+            if file_id:
+                await msg.answer_photo(photo=file_id, caption=text[:1000], reply_markup=markup)
+            else:
+                await msg.answer(text=text[:4000], reply_markup=markup, disable_web_page_preview=True)
+            if not force_new:
+                try:
+                    await msg.delete()
+                except Exception:
+                    pass
+        except TelegramBadRequest:
+            await msg.answer(text=text[:4000], reply_markup=markup, disable_web_page_preview=True)
+    else:
+        try:
+            if file_id:
+                await target.answer_photo(photo=file_id, caption=text[:1000], reply_markup=markup)
+            else:
+                await target.answer(text=text[:4000], reply_markup=markup, disable_web_page_preview=True)
+        except TelegramBadRequest:
+            await target.answer(text=text[:4000], reply_markup=markup, disable_web_page_preview=True)
+
+
+# ---------------------------------------------------------------------------
+# Генераторы экранов
+# ---------------------------------------------------------------------------
+
+def build_home_screen(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    uid = int(user["uid"])
+    unread = DB.count_unread(uid)
+    prem_str = f"✨ до {fmt_dt(int(user['premium_until']))}" if is_premium(user) else "Обычный"
+    inbox_label = f"📥 Входящие ({unread})" if unread else "📥 Входящие"
+
+    text = (
+        f"🎭 <b>{esc(CFG.bot_name)}</b> — анонимные вопросы и комплименты\n\n"
+        f"👤 <b>{esc(user.get('first_name'))}</b>\n"
+        f"🪙 Монеты: <b>{user['coins']}</b> | 💎 Статус: <b>{prem_str}</b>\n"
+        f"📩 Новых сообщений: <b>{unread}</b>\n\n"
+        f"🔗 Твоя ссылка:\n<code>{make_bot_link('u_' + user['slug'])}</code>"
+    )
+    rows = [
+        [btn(inbox_label, "inbox:0"), btn("🔗 Моя ссылка", "scr:links")],
+        [btn("💌 Комплименты", "scr:compliments"), btn("🎭 Портрет", "scr:portrait")],
+        [btn("❤️ Лайки", "scr:likes"), btn("🌐 Каталог", "pub_browse:0")],
+        [btn("🏪 Магазин", "scr:shop"), btn("👥 Рефералы", "scr:refs")],
+        [btn("👤 Профиль", "scr:profile"), btn("⚙️ Настройки", "scr:settings")],
+    ]
+    if uid == CFG.owner_id:
+        rows.append([btn("👑 Админ-панель", "scr:admin")])
+    return text, kb(*rows)
+
+
+def build_inbox_screen(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    msgs, total, unread = DB.get_inbox(uid, page=page, per_page=6)
+    if not msgs:
+        return (
+            "📥 <b>Входящие сообщения</b>\n\n"
+            "Пока здесь пусто. Поделись своей ссылкой с друзьями или в соцсетях — "
+            "и первые анонимки сразу появятся тут!",
+            kb([btn("🔗 Моя ссылка", "scr:links"), home_btn()]),
+        )
+
+    lines = [f"📥 <b>Входящие</b> (всего: {total}, новых: {unread})\n"]
+    rows: list[list[InlineKeyboardButton]] = []
+    for m in msgs:
+        badge = "🆕" if not m["is_read"] else ("❤️" if m["is_liked"] else "📩")
+        kind_tag = "💌" if m["is_compliment"] else ""
+        preview = clip_plain(m["text"], 32)
+        lines.append(f"{badge}{kind_tag} <b>#{m['id']}</b>: {esc(preview)}")
+        rows.append([btn(f"{badge} #{m['id']} • {preview}", f"msg_read:{m['id']}:{page}")])
+
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(btn("⬅️ Назад", f"inbox:{page - 1}"))
+    if (page + 1) * 6 < total:
+        nav.append(btn("Вперёд ➡️", f"inbox:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([home_btn()])
+    return "\n".join(lines), kb(*rows)
+
+
+def build_read_message_screen(m: dict[str, Any], user: dict[str, Any], page: int) -> tuple[str, InlineKeyboardMarkup]:
+    kind_title = "💌 Анонимный комплимент" if m["is_compliment"] else "📩 Анонимное сообщение"
+    like_txt = "💔 Убрать лайк" if m["is_liked"] else "❤️ Лайкнуть"
+    reply_block = f"\n\n💬 <b>Твой ответ:</b>\n{esc(m['reply_text'])}" if m["reply_text"] else ""
+
+    text = (
+        f"{kind_title} <b>#{m['id']}</b>\n"
+        f"🕒 {fmt_dt(int(m['created']))}\n\n"
+        f"«{esc(m['text'])}»"
+        f"{reply_block}"
+    )
+    rows = [
+        [btn(like_txt, f"msg_like:{m['id']}:{page}"), btn("💬 Ответить", f"msg_reply:{m['id']}")],
+    ]
+    if m.get("from_uid"):
+        rows.append([btn(f"🕵️ Подсказка об авторе ({HINT_PRICE_COINS} 🪙)", f"msg_hint:{m['id']}")])
+    rows.append([btn("🗑 Удалить", f"msg_del:{m['id']}:{page}"), btn("📥 К списку", f"inbox:{page}")])
+    rows.append([home_btn()])
+    return text, kb(*rows)
+
+
+def build_links_screen(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    link = make_bot_link(f"u_{user['slug']}")
+    vote_link = make_bot_link(f"vote_{user['slug']}")
+    text = (
+        "🔗 <b>Твои персональные ссылки</b>\n\n"
+        f"📩 Для анонимных сообщений:\n<code>{link}</code>\n\n"
+        f"🎭 Для оценки твоего портрета:\n<code>{vote_link}</code>\n\n"
+        "<i>Нажми на ссылку, чтобы скопировать, и размести в профиле Telegram / TikTok / Instagram.</i>"
+    )
+    return text, kb(
+        [btn("📤 Поделиться ссылкой", "scr:share")],
+        [btn("🎲 Новая случайная", "slug_regen"), btn("✏️ Свой адрес", "slug_custom")],
+        [home_btn()],
     )
 
 
-def mark_action(uid, kind):
-    sql("""
-        INSERT OR IGNORE INTO ot_actions(
-            uid,kind,created
-        ) VALUES(?,?,?)
-    """, (uid, kind, ts()))
+def build_share_screen(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    link = make_bot_link(f"u_{user['slug']}")
+    share_msg = f"Задай мне любой вопрос анонимно 🎭\n{link}"
+    tg_share = f"https://t.me/share/url?url={urlencode({'': link})[1:]}&text={urlencode({'': 'Напиши мне анонимно 🎭'})[1:]}"
+    text = (
+        "📤 <b>Поделиться ссылкой</b>\n\n"
+        "Готовый текст для истории или канала:\n\n"
+        f"<code>{esc(share_msg)}</code>"
+    )
+    return text, kb(
+        [btn("📨 Переслать в Telegram", url=tg_share)],
+        [btn("🔗 Назад к ссылкам", "scr:links"), home_btn()],
+    )
 
 
-def referrals(uid):
-    return val("""
-        SELECT COUNT(*) FROM ot_users
-        WHERE referrer=?
-        AND active=1 AND blocked=0
-    """, (uid,))
+def build_likes_screen(uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    liked = DB.get_liked_messages(uid, limit=8)
+    user = DB.get_user(uid) or {}
+    lines = [f"❤️ <b>Понравившиеся сообщения</b> (всего лайков: {user.get('likes_received', 0)})\n"]
+    if not liked:
+        lines.append("Ты ещё не лайкнул ни одного сообщения. Открой входящие и нажми ❤️ под лучшими!")
+    else:
+        for m in liked:
+            lines.append(f"• <b>#{m['id']}</b>: {esc(clip_plain(m['text'], 70))}")
+    return "\n".join(lines), kb([btn("📥 Входящие", "inbox:0"), home_btn()])
 
 
-def blocked_between(a, b):
-    return bool(row("""
-        SELECT 1 FROM ot_blocks
-        WHERE (owner=? AND blocked=?)
-        OR (owner=? AND blocked=?)
-    """, (a, b, b, a)))
+def build_portrait_screen(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    counts = DB.get_portrait(int(user["uid"]))
+    total = sum(counts.values())
+    vote_link = make_bot_link(f"vote_{user['slug']}")
+
+    lines = [f"🎭 <b>Твой анонимный портрет</b> (голосов: {total})\n"]
+    for key, title in PORTRAIT_TRAITS:
+        c = counts.get(key, 0)
+        pct = int((c / total) * 100) if total else 0
+        bars = "▓" * (pct // 15) + "░" * max(0, 6 - (pct // 15))
+        lines.append(f"{title}: <b>{c}</b> ({pct}%) {bars}")
+
+    lines.append(f"\n🔗 Ссылка для голосования:\n<code>{vote_link}</code>")
+    return "\n".join(lines), kb([btn("📤 Поделиться", "scr:share"), home_btn()])
 
 
-def unread(uid):
-    return val("""
-        SELECT COUNT(*) FROM ot_messages
-        WHERE receiver=?
-        AND is_read=0 AND deleted=0
-    """, (uid,))
+def build_vote_screen(target: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        f"🎭 <b>Какой человек {esc(target.get('first_name'))}?</b>\n\n"
+        "Выбери черту, которая лучше всего описывает этого пользователя (анонимно):"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    pair: list[InlineKeyboardButton] = []
+    for key, title in PORTRAIT_TRAITS:
+        pair.append(btn(title, f"vote_trait:{target['uid']}:{key}"))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    rows.append([btn("✍️ Написать сообщение", f"write_to:{target['uid']}"), home_btn()])
+    return text, kb(*rows)
 
 
-def received(uid):
-    return val("""
-        SELECT COUNT(*) FROM ot_messages
-        WHERE receiver=? AND deleted=0
-    """, (uid,))
+def build_shop_screen(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    prem_str = f"активен до {fmt_dt(int(user['premium_until']))}" if is_premium(user) else "не активен"
+    text = (
+        "🏪 <b>Магазин</b>\n\n"
+        f"🪙 Баланс монет: <b>{user['coins']}</b>\n"
+        f"💎 Premium: <b>{prem_str}</b>\n\n"
+        "<b>Что даёт Premium:</b>\n"
+        "• Безлимит на отправку сообщений в день\n"
+        "• Установка красивой персональной ссылки\n"
+        "• Скидки и приоритет в каталоге анкет"
+    )
+    rows = []
+    if CFG.ym_enabled and CFG.ym_wallet:
+        rows.append([btn("💳 Купить через ЮMoney (₽)", "scr:shop_ym")])
+    rows.append([btn("🪙 Обменять монеты на Premium", "scr:shop_bonus")])
+    rows.append([home_btn()])
+    return text, kb(*rows)
 
 
-def vote_count(uid):
-    return val("""
-        SELECT COUNT(*) FROM ot_votes
-        WHERE owner=?
-    """, (uid,))
+def build_shop_ym_screen() -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "💳 <b>Покупка через ЮMoney</b>\n\n"
+        "Оплата банковской картой или кошельком ЮMoney.\n"
+        "После оплаты зачисление происходит автоматически!\n\n"
+        "<b>💎 Premium-подписка:</b>\n"
+        "• 7 дней — 99 ₽\n"
+        "• 30 дней — 249 ₽\n"
+        "• 90 дней — 599 ₽\n\n"
+        "<b>🪙 Пакеты монет:</b>\n"
+        "• 300 🪙 — 79 ₽\n"
+        "• 1000 🪙 — 199 ₽\n"
+        "• 3000 🪙 — 499 ₽"
+    )
+    rows = [
+        [btn(f"💎 {d} дн. — {p} ₽", f"shop_buy_prem:{d}") for d, p in YM_PREMIUM_TARIFFS.items()],
+        [btn(f"🪙 {c} — {p} ₽", f"shop_buy_coins:{c}") for c, p in YM_COIN_TARIFFS.items()],
+        [btn("🏪 Назад в магазин", "scr:shop"), home_btn()],
+    ]
+    return text, kb(*rows)
 
 
-def visitors(uid):
-    return val("""
-        SELECT COUNT(DISTINCT visitor)
-        FROM ot_visits WHERE owner=?
-    """, (uid,))
+def build_shop_bonus_screen(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "🪙 <b>Обмен монет</b>\n\n"
+        f"Твой баланс: <b>{user['coins']} 🪙</b>\n\n"
+        "Выбери срок Premium за монеты:"
+    )
+    rows = [
+        [btn(f"💎 Premium {d} дней — {cost} 🪙", f"bonus_prem:{d}")]
+        for d, cost in BONUS_PREMIUM_TARIFFS.items()
+    ]
+    rows.append([btn("🏪 Назад в магазин", "scr:shop"), home_btn()])
+    return text, kb(*rows)
 
 
-def record_visit(owner, visitor, kind):
-    if owner == visitor:
+def build_refs_screen(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    ref_link = make_bot_link(f"ref_{user['uid']}")
+    text = (
+        "👥 <b>Реферальная программа</b>\n\n"
+        f"Приглашено друзей: <b>{user['refs_count']}</b>\n\n"
+        "За каждого друга по твоей ссылке:\n"
+        "• Тебе: <b>+50 🪙</b>\n"
+        "• Другу: <b>+25 🪙</b> бонусом на старт\n\n"
+        f"🔗 Твоя реферальная ссылка:\n<code>{ref_link}</code>"
+    )
+    return text, kb([home_btn()])
+
+
+def build_profile_screen(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    prem_str = f"✨ до {fmt_dt(int(user['premium_until']))}" if is_premium(user) else "Обычный"
+    bio = esc(user.get("bio") or "Не заполнено")
+    text = (
+        "👤 <b>Мой профиль</b>\n\n"
+        f"Имя: <b>{esc(user.get('first_name'))}</b> (ID: <code>{user['uid']}</code>)\n"
+        f"Статус: <b>{prem_str}</b>\n"
+        f"Монеты: <b>{user['coins']} 🪙</b>\n"
+        f"О себе: <i>{bio}</i>\n\n"
+        f"📥 Получено: <b>{user['total_received']}</b> | 📤 Отправлено: <b>{user['total_sent']}</b>\n"
+        f"❤️ Лайков: <b>{user['likes_received']}</b> | 👥 Рефералов: <b>{user['refs_count']}</b>"
+    )
+    return text, kb(
+        [btn("📊 Статистика", "scr:stats"), btn("⚙️ Настройки", "scr:settings")],
+        [btn("🌐 Каталог анкет", "pub_browse:0"), home_btn()],
+    )
+
+
+def build_stats_screen(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    counts = DB.get_portrait(int(user["uid"]))
+    votes_total = sum(counts.values())
+    text = (
+        "📊 <b>Подробная статистика</b>\n\n"
+        f"📅 В боте с: <b>{fmt_dt(int(user['created']))}</b>\n"
+        f"📩 Входящих всего: <b>{user['total_received']}</b>\n"
+        f"✍️ Отправлено всего: <b>{user['total_sent']}</b>\n"
+        f"❤️ Лайков на сообщениях: <b>{user['likes_received']}</b>\n"
+        f"🎭 Оценок в портрете: <b>{votes_total}</b>\n"
+        f"👥 Приглашено друзей: <b>{user['refs_count']}</b>\n\n"
+        f"🆘 Поддержка: {esc(CFG.support_username)}"
+    )
+    return text, kb([btn("👤 Профиль", "scr:profile"), home_btn()])
+
+
+def build_settings_screen(user: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    anon_st = "✅ Вкл" if user["allow_anon"] else "❌ Выкл"
+    pub_st = "✅ В каталоге" if user["public_profile"] else "❌ Скрыта"
+    not_st = "✅ Вкл" if user["notify_new"] else "❌ Выкл"
+    text = (
+        "⚙️ <b>Настройки профиля</b>\n\n"
+        f"• Приём анонимных сообщений: <b>{anon_st}</b>\n"
+        f"• Показывать анкету в каталоге: <b>{pub_st}</b>\n"
+        f"• Уведомления о новых сообщениях: <b>{not_st}</b>\n"
+        f"• Описание (о себе): <i>{esc(user.get('bio') or 'не задано')}</i>"
+    )
+    return text, kb(
+        [btn(f"📩 Анонимки: {anon_st}", "set_toggle:allow_anon")],
+        [btn(f"🌐 Каталог: {pub_st}", "set_toggle:public_profile")],
+        [btn(f"🔔 Уведомления: {not_st}", "set_toggle:notify_new")],
+        [btn("✏️ Изменить «О себе»", "set_bio")],
+        [home_btn()],
+    )
+
+
+def build_admin_screen() -> tuple[str, InlineKeyboardMarkup]:
+    st = DB.get_admin_stats()
+    text = (
+        f"👑 <b>Админ-панель</b> (v{VERSION})\n\n"
+        f"👥 Пользователей: <b>{st['users_total']}</b> (за 24ч: {st['users_24h']})\n"
+        f"💎 Активных Premium: <b>{st['prem_active']}</b>\n"
+        f"📩 Сообщений всего: <b>{st['msgs_total']}</b> (за 24ч: {st['msgs_24h']})\n"
+        f"💳 Оплачено заказов: <b>{st['paid_cnt']}</b> на <b>{st['paid_sum']:.0f} ₽</b>\n"
+        f"⏳ Ожидают оплаты: <b>{st['pending_cnt']}</b>"
+    )
+    return text, kb(
+        [btn("💳 ЮMoney", "adm_ym"), btn("🖼 Картинки меню", "adm_media:0")],
+        [btn("📣 Рассылка", "adm_broadcast"), btn("💾 Бэкап БД", "adm_backup")],
+        [home_btn()],
+    )
+
+
+def build_adm_media_list(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    keys = list(MENU_SCREENS.keys())
+    per_page = 8
+    total = len(keys)
+    chunk = keys[page * per_page : (page + 1) * per_page]
+    has_media = DB.list_menu_media_keys()
+
+    text = (
+        "🖼 <b>Управление картинками меню</b>\n\n"
+        f"Прикреплено картинок: <b>{len(has_media)} / {total}</b>\n"
+        "Выбери экран для просмотра, загрузки или удаления картинки:"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    for k in chunk:
+        mark = "🖼" if k in has_media else "▫️"
+        rows.append([btn(f"{mark} {MENU_SCREENS[k]} ({k})", f"adm_media_item:{k}")])
+
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(btn("⬅️", f"adm_media:{page - 1}"))
+    if (page + 1) * per_page < total:
+        nav.append(btn("➡️", f"adm_media:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([btn("👑 В админку", "scr:admin"), home_btn()])
+    return text, kb(*rows)
+
+
+# ---------------------------------------------------------------------------
+# Роутер и обработчики
+# ---------------------------------------------------------------------------
+
+router = Router()
+
+
+@router.message(CommandStart())
+async def cmd_start(msg: Message) -> None:
+    if not msg.from_user:
+        return
+    clear_state(msg.from_user.id)
+
+    args = ""
+    if msg.text and " " in msg.text:
+        args = msg.text.split(" ", 1)[1].strip()
+
+    ref_by = 0
+    if args.startswith("ref_") and args[4:].isdigit():
+        ref_by = int(args[4:])
+
+    user, _ = DB.ensure_user(
+        msg.from_user.id,
+        msg.from_user.username,
+        msg.from_user.first_name,
+        ref_by=ref_by,
+    )
+    if user["banned"]:
+        await msg.answer("⛔️ Ваш аккаунт заблокирован.")
         return
 
-    sql("""
-        INSERT OR IGNORE INTO ot_visits(
-            owner,visitor,kind,day,created
-        ) VALUES(?,?,?,?,?)
-    """, (
-        owner, visitor, kind, today(), ts()
-    ))
-
-
-# ============================================================
-# TELEGRAM
-# ============================================================
-
-dp = Dispatcher()
-
-bot = None
-
-USERNAME = ""
-
-HTTP = None
-
-LAST_CLICK = {}
-LAST_CARD = {}
-
-GRAPHICS_LOCK = asyncio.Semaphore(1)
-
-
-def btn(text, data):
-    return InlineKeyboardButton(
-        text=text,
-        callback_data=data
-    )
-
-
-def url_btn(text, url):
-    return InlineKeyboardButton(
-        text=text,
-        url=url
-    )
-
-
-def kb(*lines):
-    return InlineKeyboardMarkup(
-        inline_keyboard=list(lines)
-    )
-
-
-def back(target="home"):
-    return [
-        btn("◀️ Назад", target),
-        btn("🏠 Главная", "home")
-    ]
-
-
-def deep(token, kind="u"):
-    return (
-        f"https://t.me/{USERNAME}"
-        f"?start={kind}_{token}"
-    )
-
-
-def share_url(url, text):
-    return (
-        "https://t.me/share/url?"
-        + urlencode({
-            "url": url,
-            "text": text
-        })
-    )
-
-
-async def screen(target, text, markup=None):
-    if isinstance(target, CallbackQuery):
-        try:
-            await target.message.edit_text(
-                text,
-                reply_markup=markup
+    if args.startswith("u_"):
+        target = DB.resolve_target(args[2:])
+        if not target:
+            await msg.answer("❌ Пользователь по этой ссылке не найден.")
+        elif int(target["uid"]) == msg.from_user.id:
+            await msg.answer("🙂 Это твоя собственная ссылка! Отправь её друзьям.")
+        elif not target["allow_anon"]:
+            await msg.answer("🔒 Этот пользователь временно отключил приём анонимных сообщений.")
+        else:
+            set_state(msg.from_user.id, "write_msg", {"to_uid": int(target["uid"]), "is_compliment": 0})
+            await render_screen(
+                msg,
+                "write",
+                f"✍️ <b>Написать анонимное сообщение</b>\n\n"
+                f"Получатель: <b>{esc(target['first_name'])}</b>\n"
+                f"Отправь текст сообщения (от 3 до {CFG.msg_max_length} символов):",
+                kb([btn("❌ Отмена", "scr:home")]),
             )
             return
 
-        except TelegramAPIError as exc:
-            if "message is not modified" in str(exc):
-                return
+    if args.startswith("vote_"):
+        target = DB.resolve_target(args[5:])
+        if not target:
+            await msg.answer("❌ Пользователь не найден.")
+        elif int(target["uid"]) == msg.from_user.id:
+            t, m = build_portrait_screen(user)
+            await render_screen(msg, "portrait", t, m)
+            return
+        else:
+            t, m = build_vote_screen(target)
+            await render_screen(msg, "vote", t, m)
+            return
 
-        await target.message.answer(
-            text,
-            reply_markup=markup
+    if args.startswith("pub_") and args[4:].isdigit():
+        target = DB.get_user(int(args[4:]))
+        if target and target["public_profile"]:
+            await show_public_profile(msg, target)
+            return
+
+    t, m = build_home_screen(user)
+    await render_screen(msg, "home", t, m)
+
+
+@router.message(Command("admin"))
+async def cmd_admin(msg: Message) -> None:
+    if not msg.from_user or msg.from_user.id != CFG.owner_id:
+        return
+    clear_state(msg.from_user.id)
+    t, m = build_admin_screen()
+    await render_screen(msg, "admin", t, m)
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(msg: Message) -> None:
+    if not msg.from_user:
+        return
+    clear_state(msg.from_user.id)
+    user, _ = DB.ensure_user(msg.from_user.id, msg.from_user.username, msg.from_user.first_name)
+    t, m = build_home_screen(user)
+    await render_screen(msg, "home", t, m)
+
+
+async def show_public_profile(target_msg: CallbackQuery | Message, profile: dict[str, Any]) -> None:
+    bio = esc(profile.get("bio") or "Пользователь ещё не добавил описание.")
+    text = (
+        f"🪪 <b>Анкета пользователя {esc(profile['first_name'])}</b>\n\n"
+        f"О себе: <i>{bio}</i>\n"
+        f"📩 Получено сообщений: <b>{profile['total_received']}</b>\n"
+        f"❤️ Лайков: <b>{profile['likes_received']}</b>"
+    )
+    markup = kb(
+        [btn("✍️ Написать анонимку", f"write_to:{profile['uid']}")],
+        [btn("🎭 Оценить портрет", f"open_vote:{profile['uid']}")],
+        [btn("🌐 К каталогу", "pub_browse:0"), home_btn()],
+    )
+    await render_screen(target_msg, "public_profile", text, markup)
+
+
+# ---------------------------------------------------------------------------
+# Callback-обработчики
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data.startswith("scr:"))
+async def cb_screen(cb: CallbackQuery) -> None:
+    if not cb.from_user:
+        return
+    clear_state(cb.from_user.id)
+    user, _ = DB.ensure_user(cb.from_user.id, cb.from_user.username, cb.from_user.first_name)
+    key = cb.data.split(":", 1)[1]
+
+    if key == "home":
+        t, m = build_home_screen(user)
+    elif key == "links":
+        t, m = build_links_screen(user)
+    elif key == "share":
+        t, m = build_share_screen(user)
+    elif key == "likes":
+        t, m = build_likes_screen(user["uid"])
+    elif key == "portrait":
+        t, m = build_portrait_screen(user)
+    elif key == "compliments":
+        t = (
+            "💌 <b>Анонимные комплименты</b>\n\n"
+            "Подними настроение случайному человеку или отправь тёплые слова другу!"
         )
-
+        m = kb(
+            [btn("🎲 Случайному человеку", "comp_rand")],
+            [btn("🌐 Выбрать из каталога", "pub_browse:0")],
+            [home_btn()],
+        )
+    elif key == "shop":
+        t, m = build_shop_screen(user)
+    elif key == "shop_ym":
+        t, m = build_shop_ym_screen()
+    elif key == "shop_bonus":
+        t, m = build_shop_bonus_screen(user)
+    elif key == "refs":
+        t, m = build_refs_screen(user)
+    elif key == "profile":
+        t, m = build_profile_screen(user)
+    elif key == "stats":
+        t, m = build_stats_screen(user)
+    elif key == "settings":
+        t, m = build_settings_screen(user)
+    elif key == "admin":
+        if cb.from_user.id != CFG.owner_id:
+            await cb.answer("Нет доступа", show_alert=True)
+            return
+        t, m = build_admin_screen()
     else:
-        await target.answer(
-            text,
-            reply_markup=markup
+        t, m = build_home_screen(user)
+        key = "home"
+
+    await render_screen(cb, key, t, m)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("inbox:"))
+async def cb_inbox(cb: CallbackQuery) -> None:
+    page = int(cb.data.split(":")[1])
+    t, m = build_inbox_screen(cb.from_user.id, page=page)
+    await render_screen(cb, "inbox", t, m)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("msg_read:"))
+async def cb_msg_read(cb: CallbackQuery) -> None:
+    _, mid_s, page_s = cb.data.split(":")
+    msg_id, page = int(mid_s), int(page_s)
+    m = DB.get_message(msg_id)
+    if not m or int(m["to_uid"]) != cb.from_user.id:
+        await cb.answer("Сообщение не найдено", show_alert=True)
+        return
+    DB.mark_read(msg_id, cb.from_user.id)
+    m = DB.get_message(msg_id) or m
+    user = DB.get_user(cb.from_user.id) or {}
+    t, mk = build_read_message_screen(m, user, page)
+    await render_screen(cb, "read_message", t, mk)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("msg_like:"))
+async def cb_msg_like(cb: CallbackQuery) -> None:
+    _, mid_s, page_s = cb.data.split(":")
+    msg_id, page = int(mid_s), int(page_s)
+    ok, liked = DB.toggle_like(msg_id, cb.from_user.id)
+    if not ok:
+        await cb.answer("Ошибка", show_alert=True)
+        return
+    m = DB.get_message(msg_id)
+    user = DB.get_user(cb.from_user.id) or {}
+    if m:
+        t, mk = build_read_message_screen(m, user, page)
+        await render_screen(cb, "read_message", t, mk)
+    await cb.answer("❤️ Лайк поставлен!" if liked else "💔 Лайк убран")
+
+
+@router.callback_query(F.data.startswith("msg_del:"))
+async def cb_msg_del(cb: CallbackQuery) -> None:
+    _, mid_s, page_s = cb.data.split(":")
+    DB.delete_message(int(mid_s), cb.from_user.id)
+    t, mk = build_inbox_screen(cb.from_user.id, page=int(page_s))
+    await render_screen(cb, "inbox", t, mk)
+    await cb.answer("🗑 Удалено")
+
+
+@router.callback_query(F.data.startswith("msg_reply:"))
+async def cb_msg_reply(cb: CallbackQuery) -> None:
+    msg_id = int(cb.data.split(":")[1])
+    m = DB.get_message(msg_id)
+    if not m or int(m["to_uid"]) != cb.from_user.id:
+        await cb.answer("Не найдено", show_alert=True)
+        return
+    set_state(cb.from_user.id, "reply_msg", {"msg_id": msg_id})
+    await cb.message.answer(
+        f"💬 Напиши ответ на сообщение <b>#{msg_id}</b> (он придёт отправителю анонимно, без раскрытия тебя):",
+        reply_markup=kb([btn("❌ Отмена", "inbox:0")]),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("msg_hint:"))
+async def cb_msg_hint(cb: CallbackQuery) -> None:
+    msg_id = int(cb.data.split(":")[1])
+    m = DB.get_message(msg_id)
+    if not m or int(m["to_uid"]) != cb.from_user.id or not m.get("from_uid"):
+        await cb.answer("Нет данных об отправителе.", show_alert=True)
+        return
+    if not DB.spend_coins(cb.from_user.id, HINT_PRICE_COINS):
+        await cb.answer(f"Недостаточно монет! Нужно {HINT_PRICE_COINS} 🪙", show_alert=True)
+        return
+    sender = DB.get_user(int(m["from_uid"]))
+    if not sender:
+        await cb.answer("Отправитель не найден.", show_alert=True)
+        return
+    name = sender.get("first_name") or "Пользователь"
+    first_ch = name[0]
+    uname = sender.get("username") or ""
+    hint_uname = f", юзернейм начинается с @{uname[0]}..." if uname else ""
+    await cb.message.answer(
+        f"🕵️ <b>Подсказка по сообщению #{msg_id}:</b>\n"
+        f"Имя начинается на «<b>{esc(first_ch)}</b>», длина имени: {len(name)} симв.{esc(hint_uname)}"
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("write_to:"))
+async def cb_write_to(cb: CallbackQuery) -> None:
+    to_uid = int(cb.data.split(":")[1])
+    target = DB.get_user(to_uid)
+    if not target or not target["allow_anon"]:
+        await cb.answer("Пользователь закрыл приём сообщений.", show_alert=True)
+        return
+    set_state(cb.from_user.id, "write_msg", {"to_uid": to_uid, "is_compliment": 0})
+    await render_screen(
+        cb,
+        "write",
+        f"✍️ <b>Написать сообщение</b> для <b>{esc(target['first_name'])}</b>\n\n"
+        f"Отправь текст от 3 до {CFG.msg_max_length} символов:",
+        kb([btn("❌ Отмена", "scr:home")]),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "comp_rand")
+async def cb_comp_rand(cb: CallbackQuery) -> None:
+    target = DB.get_random_target(cb.from_user.id)
+    if not target:
+        await cb.answer("Пока нет доступных анкет для случайного комплимента.", show_alert=True)
+        return
+    tpl = random.choice(COMPLIMENT_TEMPLATES)
+    set_state(cb.from_user.id, "write_msg", {"to_uid": int(target["uid"]), "is_compliment": 1})
+    await render_screen(
+        cb,
+        "compliments",
+        f"💌 <b>Случайный получатель найден!</b> ({esc(target['first_name'])})\n\n"
+        f"Напиши свой комплимент или нажми кнопку ниже, чтобы отправить готовый:\n"
+        f"<i>«{esc(tpl)}»</i>",
+        kb(
+            [btn("✨ Отправить готовый", f"comp_send_tpl:{target['uid']}")],
+            [btn("🎲 Другой человек", "comp_rand"), home_btn()],
+        ),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("comp_send_tpl:"))
+async def cb_comp_send_tpl(cb: CallbackQuery) -> None:
+    to_uid = int(cb.data.split(":")[1])
+    ok_lim, _ = DB.check_and_inc_daily_limit(cb.from_user.id, CFG.free_messages_day)
+    if not ok_lim:
+        await cb.answer("Лимит сообщений на сегодня исчерпан!", show_alert=True)
+        return
+    tpl = random.choice(COMPLIMENT_TEMPLATES)
+    DB.create_message(to_uid, cb.from_user.id, tpl, kind="compliment", is_compliment=1)
+    DB.add_coins(cb.from_user.id, 5)
+    clear_state(cb.from_user.id)
+
+    target = DB.get_user(to_uid)
+    if target and target["notify_new"]:
+        try:
+            await cb.bot.send_message(
+                to_uid,
+                "💌 <b>Тебе пришёл анонимный комплимент!</b>\nЗагляни во входящие 👇",
+                reply_markup=kb([btn("📥 Открыть входящие", "inbox:0")]),
+            )
+        except Exception:
+            pass
+    await cb.answer("💌 Комплимент отправлен! +5 🪙", show_alert=True)
+    user = DB.get_user(cb.from_user.id) or {}
+    t, m = build_home_screen(user)
+    await render_screen(cb, "home", t, m)
+
+
+@router.callback_query(F.data.startswith("open_vote:"))
+async def cb_open_vote(cb: CallbackQuery) -> None:
+    uid = int(cb.data.split(":")[1])
+    target = DB.get_user(uid)
+    if not target:
+        await cb.answer("Не найден", show_alert=True)
+        return
+    t, m = build_vote_screen(target)
+    await render_screen(cb, "vote", t, m)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("vote_trait:"))
+async def cb_vote_trait(cb: CallbackQuery) -> None:
+    _, uid_s, trait = cb.data.split(":")
+    uid = int(uid_s)
+    if uid == cb.from_user.id:
+        await cb.answer("Нельзя голосовать за себя!", show_alert=True)
+        return
+    ok, msg_txt = DB.add_vote(uid, cb.from_user.id, trait)
+    await cb.answer(msg_txt, show_alert=True)
+    if ok:
+        target = DB.get_user(uid)
+        if target and target["notify_new"]:
+            try:
+                await cb.bot.send_message(uid, "🎭 Кто-то оценил твой анонимный портрет!")
+            except Exception:
+                pass
+
+
+@router.callback_query(F.data == "slug_regen")
+async def cb_slug_regen(cb: CallbackQuery) -> None:
+    new_slug = make_slug()
+    ok, res = DB.update_slug(cb.from_user.id, new_slug)
+    if ok:
+        user = DB.get_user(cb.from_user.id) or {}
+        t, m = build_links_screen(user)
+        await render_screen(cb, "links", t, m)
+        await cb.answer("🎲 Ссылка обновлена!")
+    else:
+        await cb.answer(res, show_alert=True)
+
+
+@router.callback_query(F.data == "slug_custom")
+async def cb_slug_custom(cb: CallbackQuery) -> None:
+    user = DB.get_user(cb.from_user.id)
+    if not is_premium(user):
+        await cb.answer("Свой красивый адрес доступен с Premium-подпиской!", show_alert=True)
+        return
+    set_state(cb.from_user.id, "set_slug")
+    await cb.message.answer(
+        "✏️ Отправь новый адрес для ссылки (от 3 до 24 латинских букв/цифр, без пробелов):",
+        reply_markup=kb([btn("❌ Отмена", "scr:links")]),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("set_toggle:"))
+async def cb_set_toggle(cb: CallbackQuery) -> None:
+    field = cb.data.split(":")[1]
+    DB.toggle_user_flag(cb.from_user.id, field)
+    user = DB.get_user(cb.from_user.id) or {}
+    t, m = build_settings_screen(user)
+    await render_screen(cb, "settings", t, m)
+    await cb.answer("Сохранено")
+
+
+@router.callback_query(F.data == "set_bio")
+async def cb_set_bio(cb: CallbackQuery) -> None:
+    set_state(cb.from_user.id, "set_bio")
+    await cb.message.answer(
+        "✏️ Напиши короткое описание о себе (до 200 символов):",
+        reply_markup=kb([btn("❌ Отмена", "scr:settings")]),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("pub_browse:"))
+async def cb_pub_browse(cb: CallbackQuery) -> None:
+    page = int(cb.data.split(":")[1])
+    profiles, total = DB.get_public_profiles(cb.from_user.id, page=page, per_page=5)
+    if not profiles:
+        await render_screen(
+            cb,
+            "publish",
+            "🌐 <b>Каталог анкет</b>\n\nПока нет открытых анкет других пользователей.",
+            kb([home_btn()]),
         )
+        await cb.answer()
+        return
+
+    lines = [f"🌐 <b>Каталог анкет</b> (всего открыто: {total})\n"]
+    rows: list[list[InlineKeyboardButton]] = []
+    for p in profiles:
+        prem = "💎 " if is_premium(p) else ""
+        bio_short = clip_plain(p.get("bio") or "Открыт к общению", 32)
+        lines.append(f"• {prem}<b>{esc(p['first_name'])}</b> — <i>{esc(bio_short)}</i>")
+        rows.append([btn(f"{prem}{p['first_name']}", f"pub_view:{p['uid']}")])
+
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(btn("⬅️", f"pub_browse:{page - 1}"))
+    if (page + 1) * 5 < total:
+        nav.append(btn("➡️", f"pub_browse:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([home_btn()])
+    await render_screen(cb, "publish", "\n".join(lines), kb(*rows))
+    await cb.answer()
 
 
-async def notify(uid, text, markup=None, force=False):
-    person = user(uid)
+@router.callback_query(F.data.startswith("pub_view:"))
+async def cb_pub_view(cb: CallbackQuery) -> None:
+    uid = int(cb.data.split(":")[1])
+    profile = DB.get_user(uid)
+    if not profile or not profile["public_profile"]:
+        await cb.answer("Анкета скрыта.", show_alert=True)
+        return
+    await show_public_profile(cb, profile)
+    await cb.answer()
 
-    if person and person["blocked"]:
-        return False
 
-    if (
-        person
-        and not force
-        and not person["notifications"]
-    ):
-        return False
+# ---------------------------------------------------------------------------
+# Покупки и проверка оплат (ЮMoney + Монеты)
+# ---------------------------------------------------------------------------
 
+@router.callback_query(F.data.startswith("shop_buy_prem:"))
+async def cb_buy_prem(cb: CallbackQuery) -> None:
+    days = int(cb.data.split(":")[1])
+    price = YM_PREMIUM_TARIFFS.get(days)
+    if not price or not CFG.ym_enabled or not CFG.ym_wallet:
+        await cb.answer("Тариф недоступен", show_alert=True)
+        return
+    order = DB.create_payment_order(cb.from_user.id, "premium", days, price)
+    await _show_payment_order(cb, order, f"💎 Premium на {days} дн.")
+
+
+@router.callback_query(F.data.startswith("shop_buy_coins:"))
+async def cb_buy_coins(cb: CallbackQuery) -> None:
+    coins = int(cb.data.split(":")[1])
+    price = YM_COIN_TARIFFS.get(coins)
+    if not price or not CFG.ym_enabled or not CFG.ym_wallet:
+        await cb.answer("Тариф недоступен", show_alert=True)
+        return
+    order = DB.create_payment_order(cb.from_user.id, "coins", coins, price)
+    await _show_payment_order(cb, order, f"🪙 {coins} монет")
+
+
+async def _show_payment_order(cb: CallbackQuery, order: dict[str, Any], title: str) -> None:
+    url_ac = YM.build_quickpay_url(int(order["price_rub"]), order["label"], payment_type="AC")
+    url_pc = YM.build_quickpay_url(int(order["price_rub"]), order["label"], payment_type="PC")
+    text = (
+        f"🧾 <b>Счёт на оплату #{order['id']}</b>\n\n"
+        f"Товар: <b>{esc(title)}</b>\n"
+        f"Сумма: <b>{order['price_rub']} ₽</b>\n"
+        f"Метка: <code>{order['label']}</code>\n\n"
+        "1️⃣ Нажми удобный способ оплаты ниже.\n"
+        "2️⃣ После оплаты товар начислится автоматически (обычно за 10–30 сек), "
+        "либо нажми <b>«🔄 Проверить оплату»</b>."
+    )
+    markup = kb(
+        [btn("💳 Оплатить картой (РФ)", url=url_ac)],
+        [btn("🟣 Оплатить кошельком ЮMoney", url=url_pc)],
+        [btn("🔄 Проверить оплату", f"ym_check:{order['id']}")],
+        [btn("🏪 Назад в магазин", "scr:shop_ym"), home_btn()],
+    )
+    await render_screen(cb, "shop_ym", text, markup)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("ym_check:"))
+async def cb_ym_check(cb: CallbackQuery) -> None:
+    uid = cb.from_user.id
+    ts = now_ts()
+    if ts - LAST_PAY_CHECK.get(uid, 0) < 5:
+        await cb.answer("Подожди 5 секунд перед повторной проверкой.", show_alert=True)
+        return
+    LAST_PAY_CHECK[uid] = ts
+
+    order_id = int(cb.data.split(":")[1])
+    order = DB.get_payment(order_id)
+    if not order or int(order["uid"]) != uid:
+        await cb.answer("Заказ не найден", show_alert=True)
+        return
+
+    ok, msg_txt, completed = await YM.check_order(order_id)
+    if ok and completed:
+        desc = (
+            f"💎 Premium на {completed['product_amount']} дн."
+            if completed["product_type"] == "premium"
+            else f"🪙 {completed['product_amount']} монет"
+        )
+        await cb.answer("✅ Оплата подтверждена!", show_alert=True)
+        user = DB.get_user(uid) or {}
+        t, m = build_home_screen(user)
+        await render_screen(cb, "home", f"🎉 <b>Успешная оплата!</b>\nЗачислено: <b>{desc}</b>\n\n" + t, m)
+    else:
+        await cb.answer(msg_txt, show_alert=True)
+
+
+@router.callback_query(F.data.startswith("bonus_prem:"))
+async def cb_bonus_prem(cb: CallbackQuery) -> None:
+    days = int(cb.data.split(":")[1])
+    cost = BONUS_PREMIUM_TARIFFS.get(days)
+    if not cost:
+        return
+    if not DB.spend_coins(cb.from_user.id, cost):
+        await cb.answer(f"Недостаточно монет! Нужно {cost} 🪙", show_alert=True)
+        return
+    until = DB.grant_premium(cb.from_user.id, days)
+    await cb.answer(f"💎 Premium активирован до {fmt_dt(until)}!", show_alert=True)
+    user = DB.get_user(cb.from_user.id) or {}
+    t, m = build_shop_screen(user)
+    await render_screen(cb, "shop", t, m)
+
+
+# ---------------------------------------------------------------------------
+# Админка: ЮMoney (OAuth мастер + диагностика) и Медиа всех 20 меню
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data == "adm_ym")
+async def cb_adm_ym(cb: CallbackQuery) -> None:
+    if cb.from_user.id != CFG.owner_id:
+        return
+    token = YM.get_token()
+    ok_fmt, diag = YM.diagnose_token(token)
+    if ok_fmt:
+        info = await YM.account_info()
+        if info.get("ok"):
+            status_txt = (
+                f"✅ Подключён\n"
+                f"• Счёт: <code>{esc(info.get('account'))}</code>\n"
+                f"• Баланс: <b>{info.get('balance')} ₽</b>"
+            )
+        else:
+            status_txt = f"❌ Ошибка API: {esc(info.get('error'))}"
+    else:
+        status_txt = f"⚠️ {esc(diag)}"
+
+    text = (
+        "💳 <b>Настройки ЮMoney</b>\n\n"
+        f"Кошелёк (QuickPay): <code>{esc(CFG.ym_wallet or 'не задан')}</code>\n"
+        f"Автопроверка: <b>{'вкл' if CFG.ym_enabled else 'выкл'}</b> (раз в {CFG.ym_interval} сек)\n"
+        f"API-токен: {status_txt}"
+    )
+    markup = kb(
+        [btn("🔑 Подключить токен", "adm_ym_token")],
+        [btn("🔄 Проверить платежи сейчас", "adm_ym_scan")],
+        [btn("👑 В админку", "scr:admin"), home_btn()],
+    )
+    await render_screen(cb, "admin", text, markup)
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm_ym_scan")
+async def cb_adm_ym_scan(cb: CallbackQuery) -> None:
+    if cb.from_user.id != CFG.owner_id:
+        return
+    credited, err = await YM.scan_recent_payments()
+    if err:
+        await cb.answer(f"Ошибка: {err[:180]}", show_alert=True)
+        return
+    for order in credited:
+        await notify_paid_order(cb.bot, order)
+    await cb.answer(f"Проверено! Новых зачислений: {len(credited)}", show_alert=True)
+
+
+@router.callback_query(F.data == "adm_ym_token")
+async def cb_adm_ym_token(cb: CallbackQuery) -> None:
+    if cb.from_user.id != CFG.owner_id:
+        return
+    set_state(cb.from_user.id, "adm_ym_step1")
+    await cb.message.answer(
+        "🔑 <b>Подключение ЮMoney OAuth (шаг 1/2)</b>\n\n"
+        "Создай приложение на https://yoomoney.ru/myservices/new "
+        f"с <b>Redirect URI</b>: <code>{DEFAULT_YM_REDIRECT_URI}</code>\n\n"
+        "Затем отправь данные одним сообщением через пробел:\n"
+        "• Без <code>client_secret</code>:\n"
+        f"<code>CLIENT_ID {DEFAULT_YM_REDIRECT_URI}</code>\n"
+        "• С <code>client_secret</code>:\n"
+        f"<code>CLIENT_ID CLIENT_SECRET {DEFAULT_YM_REDIRECT_URI}</code>\n\n"
+        f"<i>Если указать только CLIENT_ID (или CLIENT_ID CLIENT_SECRET), "
+        f"подставится {DEFAULT_YM_REDIRECT_URI}</i>",
+        reply_markup=kb([btn("❌ Отмена", "adm_ym")]),
+        disable_web_page_preview=True,
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm_media:"))
+async def cb_adm_media(cb: CallbackQuery) -> None:
+    if cb.from_user.id != CFG.owner_id:
+        return
+    page = int(cb.data.split(":")[1])
+    t, m = build_adm_media_list(page)
+    await render_screen(cb, "admin", t, m)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm_media_item:"))
+async def cb_adm_media_item(cb: CallbackQuery) -> None:
+    if cb.from_user.id != CFG.owner_id:
+        return
+    mkey = cb.data.split(":", 1)[1]
+    title = MENU_SCREENS.get(mkey, mkey)
+    fid = DB.get_menu_media(mkey)
+    status = "🖼 Прикреплена" if fid else "▫️ Не задана"
+    text = f"🖼 <b>Экран: {esc(title)}</b> (<code>{esc(mkey)}</code>)\n\nСтатус картинки: <b>{status}</b>"
+    rows = [[btn("📤 Загрузить / заменить фото", f"adm_media_upload:{mkey}")]]
+    if fid:
+        rows.append([btn("🗑 Удалить фото", f"adm_media_del:{mkey}")])
+    rows.append([btn("⬅️ К списку экранов", "adm_media:0"), btn("👑 Админка", "scr:admin")])
+
+    if fid:
+        try:
+            await cb.message.answer_photo(photo=fid, caption=text, reply_markup=kb(*rows))
+            try:
+                await cb.message.delete()
+            except Exception:
+                pass
+            await cb.answer()
+            return
+        except TelegramBadRequest:
+            pass
+    await render_screen(cb, "admin", text, kb(*rows))
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm_media_upload:"))
+async def cb_adm_media_upload(cb: CallbackQuery) -> None:
+    if cb.from_user.id != CFG.owner_id:
+        return
+    mkey = cb.data.split(":", 1)[1]
+    set_state(cb.from_user.id, "adm_upload_media", {"menu_key": mkey})
+    await cb.message.answer(
+        f"📸 Отправь новое фото (картинку) для экрана <b>{esc(MENU_SCREENS.get(mkey, mkey))}</b>:",
+        reply_markup=kb([btn("❌ Отмена", f"adm_media_item:{mkey}")]),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm_media_del:"))
+async def cb_adm_media_del(cb: CallbackQuery) -> None:
+    if cb.from_user.id != CFG.owner_id:
+        return
+    mkey = cb.data.split(":", 1)[1]
+    DB.del_menu_media(mkey)
+    await cb.answer("🗑 Картинка удалена!", show_alert=True)
+    t, m = build_adm_media_list(0)
+    await render_screen(cb, "admin", t, m, force_new=True)
+
+
+@router.callback_query(F.data == "adm_broadcast")
+async def cb_adm_broadcast(cb: CallbackQuery) -> None:
+    if cb.from_user.id != CFG.owner_id:
+        return
+    set_state(cb.from_user.id, "adm_broadcast")
+    await cb.message.answer(
+        "📣 Отправь текст (или фото с подписью) для рассылки всем пользователям:",
+        reply_markup=kb([btn("❌ Отмена", "scr:admin")]),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm_backup")
+async def cb_adm_backup(cb: CallbackQuery) -> None:
+    if cb.from_user.id != CFG.owner_id:
+        return
+    p = DB.backup_to(CFG.backups_dir, CFG.backup_keep_days)
+    await cb.answer(f"💾 Бэкап создан: {p.name}", show_alert=True)
+
+
+# ---------------------------------------------------------------------------
+# Обработчик текстовых сообщений и фото по состояниям
+# ---------------------------------------------------------------------------
+
+@router.message()
+async def on_message(msg: Message) -> None:
+    if not msg.from_user:
+        return
+    uid = msg.from_user.id
+    user, _ = DB.ensure_user(uid, msg.from_user.username, msg.from_user.first_name)
+    if user["banned"]:
+        return
+
+    st_name, st_data = get_state(uid)
+
+    if st_name == "adm_upload_media" and uid == CFG.owner_id:
+        if not msg.photo:
+            await msg.answer("❌ Отправь именно фотографию (как фото, не файлом).")
+            return
+        mkey = st_data["menu_key"]
+        DB.set_menu_media(mkey, msg.photo[-1].file_id)
+        clear_state(uid)
+        await msg.answer(
+            f"✅ Картинка для экрана <b>{esc(MENU_SCREENS.get(mkey, mkey))}</b> сохранена!",
+            reply_markup=kb([btn("🖼 К экранам", "adm_media:0"), btn("👑 Админка", "scr:admin")]),
+        )
+        return
+
+    if st_name == "adm_broadcast" and uid == CFG.owner_id:
+        clear_state(uid)
+        uids = DB.get_all_user_ids()
+        sent, failed = 0, 0
+        await msg.answer(f"📣 Начинаю рассылку по {len(uids)} пользователям...")
+        for target_uid in uids:
+            try:
+                await msg.copy_to(target_uid)
+                sent += 1
+            except (TelegramForbiddenError, TelegramBadRequest):
+                failed += 1
+            except Exception:
+                failed += 1
+            await asyncio.sleep(0.04)
+        await msg.answer(f"✅ Рассылка завершена!\nДоставлено: <b>{sent}</b> | Ошибок: <b>{failed}</b>")
+        return
+
+    text = (msg.text or "").strip()
+    if not text:
+        return
+
+    if st_name == "adm_ym_step1" and uid == CFG.owner_id:
+        parts = text.split()
+        client_id = parts[0].strip()
+        client_secret = ""
+        redirect_uri = DEFAULT_YM_REDIRECT_URI
+
+        if len(parts) == 2:
+            if parts[1].startswith(("http://", "https://")):
+                redirect_uri = parts[1].strip()
+            else:
+                client_secret = parts[1].strip()
+        elif len(parts) >= 3:
+            client_secret = parts[1].strip()
+            redirect_uri = parts[2].strip()
+
+        ok, res = await YM.create_oauth_url(client_id, redirect_uri)
+        if not ok:
+            await msg.answer(f"❌ {esc(res)}")
+            return
+
+        set_state(
+            uid,
+            "adm_ym_step2",
+            {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "redirect_uri": redirect_uri,
+            },
+        )
+        await msg.answer(
+            "🔑 <b>Подключение ЮMoney OAuth (шаг 2/2)</b>\n\n"
+            f"1️⃣ Перейди по ссылке и нажми <b>«Разрешить»</b>:\n{res}\n\n"
+            "2️⃣ После подтверждения браузер перекинет на адрес вида:\n"
+            f"<code>{esc(redirect_uri)}/?code=...</code>\n\n"
+            "3️⃣ Скопируй <b>всю ссылку целиком из адресной строки</b> и отправь её мне.",
+            disable_web_page_preview=True,
+        )
+        return
+
+    if st_name == "adm_ym_step2" and uid == CFG.owner_id:
+        code = ""
+        if text.startswith(("http://", "https://")):
+            parsed = urlparse(text)
+            qs = parse_qs(parsed.query)
+            if "error" in qs:
+                await msg.answer(f"❌ ЮMoney вернул ошибку: <code>{esc(qs['error'][0])}</code>")
+                return
+            code = (qs.get("code") or [""])[0].strip()
+        elif "code=" in text:
+            qs = parse_qs(text.lstrip("?"))
+            code = (qs.get("code") or [""])[0].strip()
+        else:
+            code = text
+
+        if not code:
+            await msg.answer(
+                "❌ Не удалось найти <code>?code=...</code> в сообщении.\n"
+                "Скопируй всю ссылку из адресной строки браузера после редиректа и отправь снова."
+            )
+            return
+
+        ok, token_or_err = await YM.exchange_oauth_code(
+            client_id=st_data["client_id"],
+            code=code,
+            redirect_uri=st_data["redirect_uri"],
+            client_secret=st_data.get("client_secret", ""),
+        )
+        if not ok:
+            await msg.answer(f"❌ {esc(token_or_err)}")
+            return
+
+        DB.set_setting("ym_token", token_or_err)
+        clear_state(uid)
+
+        info = await YM.account_info()
+        if info.get("ok"):
+            await msg.answer(
+                "✅ <b>ЮMoney успешно подключён!</b>\n"
+                f"Кошелёк: <code>{esc(info.get('account'))}</code>\n"
+                f"Баланс: <b>{info.get('balance', 0)} ₽</b>",
+                reply_markup=kb([btn("💳 К настройкам ЮMoney", "adm_ym"), home_btn()]),
+            )
+        else:
+            await msg.answer(
+                f"⚠️ Токен сохранён, но проверка вернула ошибку:\n<code>{esc(info.get('error'))}</code>"
+            )
+        return
+
+    if st_name == "write_msg":
+        if not (3 <= len(text) <= CFG.msg_max_length):
+            await msg.answer(f"❌ Длина сообщения должна быть от 3 до {CFG.msg_max_length} символов.")
+            return
+        ts = now_ts()
+        if ts - LAST_MSG_TS.get(uid, 0) < CFG.msg_cooldown:
+            wait = CFG.msg_cooldown - (ts - LAST_MSG_TS[uid])
+            await msg.answer(f"⏳ Подожди {wait} сек. перед следующей отправкой.")
+            return
+        ok_lim, left = DB.check_and_inc_daily_limit(uid, CFG.free_messages_day)
+        if not ok_lim:
+            await msg.answer(
+                f"🚫 Лимит на сегодня ({CFG.free_messages_day} сообщений) исчерпан. "
+                "Оформи Premium в магазине для безлимита!"
+            )
+            clear_state(uid)
+            return
+
+        LAST_MSG_TS[uid] = ts
+        to_uid = int(st_data["to_uid"])
+        is_comp = int(st_data.get("is_compliment", 0))
+        DB.create_message(to_uid, uid, text, kind=("compliment" if is_comp else "anon"), is_compliment=is_comp)
+        DB.add_coins(uid, 3)
+        clear_state(uid)
+
+        target = DB.get_user(to_uid)
+        if target and target["notify_new"]:
+            try:
+                await msg.bot.send_message(
+                    to_uid,
+                    "📩 <b>Тебе пришло новое анонимное сообщение!</b>",
+                    reply_markup=kb([btn("📥 Читать входящие", "inbox:0")]),
+                )
+            except Exception:
+                pass
+
+        await msg.answer(
+            f"✅ Сообщение отправлено анонимно! (+3 🪙)\n"
+            f"Осталось сегодня: {'∞' if left > 500 else left}",
+            reply_markup=kb([btn("✍️ Написать ещё", f"write_to:{to_uid}"), home_btn()]),
+        )
+        return
+
+    if st_name == "reply_msg":
+        if not (1 <= len(text) <= CFG.msg_max_length):
+            await msg.answer(f"❌ Длина ответа до {CFG.msg_max_length} символов.")
+            return
+        mid = int(st_data["msg_id"])
+        m = DB.get_message(mid)
+        if m and int(m["to_uid"]) == uid:
+            DB.set_reply(mid, uid, text)
+            if m.get("from_uid"):
+                try:
+                    await msg.bot.send_message(
+                        int(m["from_uid"]),
+                        f"💬 <b>Пришёл ответ на твоё анонимное сообщение:</b>\n\n"
+                        f"<i>Твоё: «{esc(clip_plain(m['text'], 120))}»</i>\n"
+                        f"Ответ: <b>{esc(text)}</b>",
+                    )
+                except Exception:
+                    pass
+        clear_state(uid)
+        await msg.answer("✅ Ответ отправлен!", reply_markup=kb([btn("📥 Входящие", "inbox:0"), home_btn()]))
+        return
+
+    if st_name == "set_bio":
+        DB.set_bio(uid, text)
+        clear_state(uid)
+        user = DB.get_user(uid) or {}
+        t, mk = build_settings_screen(user)
+        await render_screen(msg, "settings", t, mk)
+        return
+
+    if st_name == "set_slug":
+        ok, res = DB.update_slug(uid, text)
+        if not ok:
+            await msg.answer(f"❌ {res}")
+            return
+        clear_state(uid)
+        user = DB.get_user(uid) or {}
+        t, mk = build_links_screen(user)
+        await render_screen(msg, "links", t, mk)
+        return
+
+    t, mk = build_home_screen(user)
+    await render_screen(msg, "home", t, mk)
+
+
+# ---------------------------------------------------------------------------
+# Фоновые задачи (проверка оплат ЮMoney и автобэкап/отчёт)
+# ---------------------------------------------------------------------------
+
+async def notify_paid_order(bot: Bot, order: dict[str, Any]) -> None:
+    desc = (
+        f"💎 Premium на {order['product_amount']} дн."
+        if order["product_type"] == "premium"
+        else f"🪙 {order['product_amount']} монет"
+    )
     try:
         await bot.send_message(
-            uid,
-            text,
-            reply_markup=markup
+            int(order["uid"]),
+            f"🎉 <b>Оплата по счёту #{order['id']} подтверждена!</b>\n"
+            f"Начислено: <b>{desc}</b>",
+            reply_markup=kb([home_btn()]),
         )
-
-        return True
-
-    except TelegramAPIError:
-        return False
-
-
-# ============================================================
-# РЕФЕРАЛЬНАЯ СИСТЕМА
-# ============================================================
-
-async def activate(uid):
-    item = user(uid)
-
-    if (
-        not item
-        or item["active"]
-        or item["blocked"]
-        or not item["published"]
-        or item["created"] >= day_start()
-    ):
-        return
-
-    actions = val("""
-        SELECT COUNT(*) FROM ot_actions
-        WHERE uid=?
-    """, (uid,))
-
-    if actions < 1:
-        return
-
-    parent = item["referrer"]
-
-    with transaction():
-        result = sql("""
-            UPDATE ot_users
-            SET active=1
-            WHERE id=? AND active=0
-        """, (uid,))
-
-        if result.rowcount != 1:
-            return
-
-        if not parent:
-            return
-
-        count = referrals(parent)
-
-        unlocked = []
-
-        for threshold, title in ACHIEVEMENTS:
-            if count < threshold:
-                continue
-
-            added = sql("""
-                INSERT OR IGNORE INTO ot_rewards(
-                    uid,code,created
-                ) VALUES(?,?,?)
-            """, (
-                parent,
-                f"ref_{threshold}",
-                ts()
-            ))
-
-            if added.rowcount == 1:
-                unlocked.append(title)
-
-    text = (
-        "🚀 <b>Новый активный друг!</b>\n\n"
-        f"👥 Активных приглашённых: {count}"
-    )
-
-    if unlocked:
-        text += (
-            "\n\n🏆 Новые достижения:\n"
-            + "\n".join(unlocked)
-        )
-
-    await notify(
-        parent,
-        text,
-        kb([
-            btn("🏆 Мои достижения", "rewards")
-        ])
-    )
-
-
-# ============================================================
-# ГЛАВНОЕ МЕНЮ
-# ============================================================
-
-async def home(target, uid):
-    clear_state(uid)
-
-    item = user(uid)
-
-    new_messages = unread(uid)
-    votes = vote_count(uid)
-    views = visitors(uid)
-
-    text = (
-        f"💜 <b>{esc(BOT_NAME)}</b>\n\n"
-        f"Привет, <b>{esc(item['name'])}</b>!\n\n"
-        f"💌 Новых сообщений: {new_messages}\n"
-        f"🪞 Получено мнений: {votes}\n"
-        f"👀 Посетителей: {views}\n\n"
-    )
-
-    if item["published"]:
-        text += (
-            "✨ Твоя персональная страница готова!"
-        )
-    else:
-        text += (
-            "Создай страницу и узнай, "
-            "что о тебе думают друзья."
-        )
-
-    inbox_title = (
-        f"💌 Входящие · {new_messages}"
-        if new_messages else
-        "💌 Входящие"
-    )
-
-    lines = [
-        [
-            btn(inbox_title, "inbox:0"),
-            btn("🔗 Моя ссылка", "links")
-        ],
-        [
-            btn("🪞 Мой портрет", "portrait"),
-            btn("📊 Статистика", "stats")
-        ],
-        [
-            btn("🌹 Комплименты", "complink"),
-            btn("🏆 Награды", "rewards")
-        ],
-        [
-            btn("👤 Профиль", "profile"),
-            btn("⚙️ Настройки", "settings")
-        ]
-    ]
-
-    if item["published"]:
-        lines.append([
-            btn("🚀 Поделиться страницей", "links")
-        ])
-    else:
-        lines.append([
-            btn("💜 Создать мою страницу", "publish")
-        ])
-
-    if uid == OWNER_ID:
-        lines.append([
-            btn("👑 Бизнес-центр", "admin")
-        ])
-
-    await screen(
-        target,
-        text,
-        kb(*lines)
-    )
-
-
-# ============================================================
-# ПУБЛИКАЦИЯ ПРОФИЛЯ
-# ============================================================
-
-async def publish_menu(target, uid):
-    item = user(uid)
-
-    await screen(
-        target,
-        "💜 <b>Твоя персональная страница</b>\n\n"
-        f"Имя страницы: <b>{esc(item['name'])}</b>\n\n"
-        "После публикации любой человек, "
-        "получивший ссылку, сможет увидеть "
-        "это имя и оставить тебе сообщение.\n\n"
-        "Имя отправителя получателю не показывается. "
-        "Сервис хранит идентификатор отправителя "
-        "для защиты от злоупотреблений.\n\n"
-        "Ты можешь изменить имя, отключить "
-        "сообщения или закрыть страницу.",
-        kb(
-            [
-                btn("✅ Опубликовать", "publish_yes")
-            ],
-            [
-                btn("✏️ Изменить имя", "rename")
-            ],
-            [btn("🏠 Главная", "home")]
-        )
-    )
-
-
-async def publish_yes(target, uid):
-    sql("""
-        UPDATE ot_users SET published=1
-        WHERE id=?
-    """, (uid,))
-
-    await links_menu(target, uid)
-
-
-# ============================================================
-# ПЕРСОНАЛЬНЫЕ ССЫЛКИ
-# ============================================================
-
-async def links_menu(target, uid):
-    item = user(uid)
-
-    if not item["published"]:
-        await publish_menu(target, uid)
-        return
-
-    token = item["token"]
-
-    main_link = deep(token)
-
-    text = (
-        "🔗 <b>Мои персональные ссылки</b>\n\n"
-        "Скопируй ссылку и размести её "
-        "в социальных сетях.\n\n"
-        f"<code>{esc(main_link)}</code>\n\n"
-        "Или выбери готовый формат публикации."
-    )
-
-    if WEB_ENABLED:
-        text += (
-            "\n\n🌐 Веб-страница:\n"
-            f"<code>{esc(WEB_URL)}/u/{esc(token)}</code>"
-        )
-
-    await screen(
-        target,
-        text,
-        kb(
-            [
-                btn("💌 Признания", "share:m"),
-                btn("🪞 Мнения", "share:p")
-            ],
-            [
-                btn("🌹 Комплименты", "share:c"),
-                btn("💜 Моя страница", "share:u")
-            ],
-            [
-                btn("🖼 Создать историю", "card")
-            ],
-            [
-                btn("📊 Статистика", "stats"),
-                btn("🏠 Главная", "home")
-            ]
-        )
-    )
-
-
-async def share_menu(target, uid, kind):
-    item = user(uid)
-
-    if not item["published"]:
-        await publish_menu(target, uid)
-        return
-
-    if kind not in SHARE_TEXTS:
-        return
-
-    url = deep(item["token"], kind)
-
-    text = SHARE_TEXTS[kind]
-
-    await screen(
-        target,
-        "🚀 <b>Готовый текст для публикации</b>\n\n"
-        f"{esc(text)}\n\n"
-        f"<code>{esc(url)}</code>",
-        kb(
-            [
-                url_btn(
-                    "📤 Поделиться в Telegram",
-                    share_url(url, text)
-                )
-            ],
-            [
-                btn("🖼 Карточка для истории", "card")
-            ],
-            back("links")
-        )
-    )
-
-
-# ============================================================
-# ПУБЛИЧНАЯ СТРАНИЦА ПОЛЬЗОВАТЕЛЯ
-# ============================================================
-
-async def public_profile(target, uid, owner):
-    person = user(owner)
-
-    if (
-        not person
-        or not person["published"]
-        or person["blocked"]
-        or blocked_between(uid, owner)
-    ):
-        await screen(
-            target,
-            "Эта страница сейчас недоступна.",
-            kb([btn("🏠 Главная", "home")])
-        )
-        return
-
-    if uid == owner:
-        await links_menu(target, uid)
-        return
-
-    lines = []
-
-    if person["messages_enabled"]:
-        lines.append([
-            btn(
-                "💌 Написать анонимно",
-                f"write:{person['token']}"
-            )
-        ])
-
-        lines.append([
-            btn(
-                "🌹 Сделать комплимент",
-                f"comp:{person['token']}"
-            )
-        ])
-
-    if person["votes_enabled"]:
-        lines.append([
-            btn(
-                "🪞 Оставить своё мнение",
-                f"vote:{person['token']}"
-            )
-        ])
-
-    lines.append([
-        btn("💜 Создать свою страницу", "publish")
-    ])
-
-    await screen(
-        target,
-        "💜 <b>Откровенно</b>\n\n"
-        f"Страница пользователя "
-        f"<b>{esc(person['name'])}</b>\n\n"
-        "Напиши то, что давно хотел сказать.\n\n"
-        "Получатель не увидит твоё имя. "
-        "Отправитель известен сервису "
-        "для предотвращения злоупотреблений.",
-        kb(*lines)
-    )
-
-
-# ============================================================
-# ПРОВЕРКА СООБЩЕНИЙ
-# ============================================================
-
-def can_send(sender, receiver):
-    person = user(receiver)
-
-    if sender == receiver:
-        return "Нельзя отправить сообщение себе."
-
-    if (
-        not person
-        or person["blocked"]
-        or not person["published"]
-        or not person["messages_enabled"]
-    ):
-        return "Получатель отключил сообщения."
-
-    if blocked_between(sender, receiver):
-        return "Отправка сообщений недоступна."
-
-    sent_today = val("""
-        SELECT COUNT(*) FROM ot_messages
-        WHERE sender=? AND created>=?
-    """, (sender, day_start()))
-
-    if sent_today >= MESSAGE_LIMIT_DAY:
-        return "На сегодня лимит сообщений исчерпан."
-
-    to_person = val("""
-        SELECT COUNT(*) FROM ot_messages
-        WHERE sender=? AND receiver=?
-        AND created>=?
-    """, (sender, receiver, day_start()))
-
-    if to_person >= MESSAGE_LIMIT_PERSON:
-        return (
-            "Сегодня ты уже отправил этому "
-            "пользователю максимальное число сообщений."
-        )
-
-    last = val("""
-        SELECT MAX(created) FROM ot_messages
-        WHERE sender=?
-    """, (sender,))
-
-    remaining = MESSAGE_COOLDOWN - (ts() - last)
-
-    if remaining > 0:
-        return f"Подожди ещё {remaining} сек."
-
-    return ""
-
-
-def validate_text(text):
-    text = text.strip()
-
-    if len(text) < 3:
-        return "Сообщение слишком короткое."
-
-    if len(text) > MAX_MESSAGE_LENGTH:
-        return (
-            f"Максимальная длина — "
-            f"{MAX_MESSAGE_LENGTH} символов."
-        )
-
-    if re.search(
-        r"https?://|www\.|t\.me/|@\w{4,}",
-        text,
-        re.IGNORECASE
-    ):
-        return "Ссылки и упоминания запрещены."
-
-    if re.search(r"(.)\1{14,}", text):
-        return "Слишком много повторяющихся символов."
-
-    return ""
-
-
-# ============================================================
-# АНОНИМНАЯ ПОЧТА
-# ============================================================
-
-async def write_menu(target, uid, token):
-    person = public_user(token)
-
-    if not person:
-        await home(target, uid)
-        return
-
-    error = can_send(uid, person["id"])
-
-    if error:
-        await screen(
-            target,
-            esc(error),
-            kb([btn("🏠 Главная", "home")])
-        )
-        return
-
-    lines = [
-        [
-            btn(
-                "❓ Вопрос",
-                f"category:{token}:question"
-            ),
-            btn(
-                "💜 Признание",
-                f"category:{token}:love"
-            )
-        ],
-        [
-            btn(
-                "🤫 Секрет",
-                f"category:{token}:secret"
-            ),
-            btn(
-                "💬 Мнение",
-                f"category:{token}:opinion"
-            )
-        ],
-        [
-            btn(
-                "🙏 Спасибо",
-                f"category:{token}:thanks"
-            ),
-            btn(
-                "🌟 Воспоминание",
-                f"category:{token}:memory"
-            )
-        ],
-        [btn("🏠 Главная", "home")]
-    ]
-
-    await screen(
-        target,
-        "💌 <b>Анонимное сообщение</b>\n\n"
-        f"Получатель: {esc(person['name'])}\n\n"
-        "Выбери категорию сообщения.",
-        kb(*lines)
-    )
-
-
-async def choose_category(target, uid, token, category):
-    person = public_user(token)
-
-    if not person or category not in CATEGORIES:
-        return
-
-    error = can_send(uid, person["id"])
-
-    if error:
-        await screen(
-            target,
-            esc(error),
-            kb([btn("🏠 Главная", "home")])
-        )
-        return
-
-    set_state(
-        uid,
-        "writing",
-        {
-            "receiver": person["id"],
-            "category": category
-        }
-    )
-
-    await screen(
-        target,
-        f"<b>{CATEGORIES[category]}</b>\n\n"
-        f"Получатель: {esc(person['name'])}\n\n"
-        "Отправь своё сообщение следующим сообщением.\n\n"
-        f"Максимум {MAX_MESSAGE_LENGTH} символов.\n"
-        "Не отправляй угрозы, оскорбления "
-        "и чужие персональные данные.",
-        kb([btn("❌ Отменить", "home")])
-    )
-
-
-async def deliver(target, sender, receiver, category, body):
-    error = can_send(sender, receiver)
-
-    if error:
-        clear_state(sender)
-
-        await screen(
-            target,
-            esc(error),
-            kb([btn("🏠 Главная", "home")])
-        )
-        return
-
-    error = validate_text(body)
-
-    if error:
-        await screen(
-            target,
-            esc(error),
-            kb([btn("❌ Отменить", "home")])
-        )
-        return
-
-    if category not in CATEGORIES:
-        return
-
-    with transaction():
-        result = sql("""
-            INSERT INTO ot_messages(
-                sender,receiver,category,
-                body,created
-            ) VALUES(?,?,?,?,?)
-        """, (
-            sender,
-            receiver,
-            category,
-            body,
-            ts()
-        ))
-
-        message_id = result.lastrowid
-
-        clear_state(sender)
-
-        mark_action(sender, "message")
-
-    await notify(
-        receiver,
-        "💌 <b>Новое анонимное сообщение!</b>\n\n"
-        f"{CATEGORIES[category]}\n\n"
-        "Кто-то оставил тебе послание.",
-        kb([
-            btn(
-                "💜 Прочитать",
-                f"read:{message_id}"
-            )
-        ])
-    )
-
-    await screen(
-        target,
-        "✅ <b>Сообщение сохранено во входящих!</b>\n\n"
-        "А что твои друзья думают о тебе?\n\n"
-        "Создай свою страницу и получай "
-        "анонимные сообщения бесплатно.",
-        kb(
-            [
-                btn("💜 Моя страница", "links")
-            ],
-            [
-                btn("🏠 Главное меню", "home")
-            ]
-        )
-    )
-
-
-# ============================================================
-# КОМПЛИМЕНТЫ
-# ============================================================
-
-async def compliments_menu(target, uid, token):
-    person = public_user(token)
-
-    if not person:
-        return
-
-    error = can_send(uid, person["id"])
-
-    if error:
-        await screen(
-            target,
-            esc(error),
-            kb([btn("🏠 Главная", "home")])
-        )
-        return
-
-    lines = []
-
-    for i, compliment in enumerate(COMPLIMENTS):
-        lines.append([
-            btn(
-                compliment,
-                f"sendcomp:{token}:{i}"
-            )
-        ])
-
-    lines.append([btn("🏠 Главная", "home")])
-
-    await screen(
-        target,
-        "🌹 <b>Анонимный комплимент</b>\n\n"
-        f"Получатель: {esc(person['name'])}\n\n"
-        "Выбери приятные слова.",
-        kb(*lines)
-    )
-
-
-# ============================================================
-# ВХОДЯЩИЕ СООБЩЕНИЯ
-# ============================================================
-
-async def inbox(target, uid, page=0):
-    clear_state(uid)
-
-    page = max(0, page)
-
-    limit = 7
-    offset = page * limit
-
-    data = rows("""
-        SELECT * FROM ot_messages
-        WHERE receiver=? AND deleted=0
-        ORDER BY id DESC
-        LIMIT ? OFFSET ?
-    """, (uid, limit, offset))
-
-    total = received(uid)
-
-    text = (
-        "💌 <b>Входящие сообщения</b>\n\n"
-        f"📨 Всего: {total}\n"
-        f"🔔 Непрочитанных: {unread(uid)}\n\n"
-    )
-
-    lines = []
-
-    if not data:
-        text += (
-            "Здесь пока пусто.\n"
-            "Поделись своей ссылкой, "
-            "чтобы получить первые сообщения."
-        )
-
-    for item in data:
-        icon = "📩" if not item["is_read"] else "📨"
-
-        category = CATEGORIES.get(
-            item["category"],
-            "Сообщение"
-        )
-
-        date = datetime.fromtimestamp(
-            item["created"], TZ
-        ).strftime("%d.%m %H:%M")
-
-        lines.append([
-            btn(
-                f"{icon} {category} · {date}",
-                f"read:{item['id']}"
-            )
-        ])
-
-    navigation = []
-
-    if page > 0:
-        navigation.append(
-            btn("◀️", f"inbox:{page-1}")
-        )
-
-    if offset + limit < total:
-        navigation.append(
-            btn("▶️", f"inbox:{page+1}")
-        )
-
-    if navigation:
-        lines.append(navigation)
-
-    lines.append([
-        btn("🔗 Поделиться ссылкой", "links")
-    ])
-
-    lines.append([btn("🏠 Главная", "home")])
-
-    await screen(target, text, kb(*lines))
-
-
-async def read_message(target, uid, message_id):
-    item = row("""
-        SELECT * FROM ot_messages
-        WHERE id=? AND receiver=? AND deleted=0
-    """, (message_id, uid))
-
-    if not item:
-        await inbox(target, uid)
-        return
-
-    sql("""
-        UPDATE ot_messages
-        SET is_read=1
-        WHERE id=? AND receiver=?
-    """, (message_id, uid))
-
-    category = CATEGORIES.get(
-        item["category"],
-        "💌 Сообщение"
-    )
-
-    text = (
-        f"<b>{category}</b>\n"
-        f"🕐 {date_text(item['created'])}\n\n"
-        f"{esc(item['body'])}"
-    )
-
-    lines = []
-
-    if item["reply"]:
-        text += (
-            "\n\n💬 <b>Твой ответ:</b>\n"
-            f"{esc(item['reply'])}"
-        )
-
-    elif not blocked_between(uid, item["sender"]):
-        lines.append([
-            btn("💬 Ответить", f"reply:{message_id}")
-        ])
-
-    lines.extend([
-        [
-            btn("🚫 Блокировать", f"block:{message_id}"),
-            btn("🚨 Жалоба", f"report:{message_id}")
-        ],
-        [
-            btn("🗑 Удалить", f"delete:{message_id}")
-        ],
-        back("inbox:0")
-    ])
-
-    await screen(target, text, kb(*lines))
-
-
-async def reply_start(target, uid, message_id):
-    item = row("""
-        SELECT * FROM ot_messages
-        WHERE id=? AND receiver=?
-        AND deleted=0 AND reply IS NULL
-    """, (message_id, uid))
-
-    if not item:
-        await inbox(target, uid)
-        return
-
-    if blocked_between(uid, item["sender"]):
-        await inbox(target, uid)
-        return
-
-    set_state(
-        uid,
-        "reply",
-        {"id": message_id}
-    )
-
-    await screen(
-        target,
-        "💬 <b>Ответить отправителю</b>\n\n"
-        f"{esc(item['body'])}\n\n"
-        "Напиши ответ следующим сообщением.",
-        kb([btn("❌ Отменить", "inbox:0")])
-    )
-
-
-async def send_reply(message, uid, message_id, text):
-    error = validate_text(text)
-
-    if error:
-        await message.answer(esc(error))
-        return
-
-    item = row("""
-        SELECT * FROM ot_messages
-        WHERE id=? AND receiver=?
-        AND deleted=0 AND reply IS NULL
-    """, (message_id, uid))
-
-    if not item or blocked_between(uid, item["sender"]):
-        clear_state(uid)
-
-        await message.answer(
-            "Ответить на сообщение невозможно."
-        )
-        return
-
-    result = sql("""
-        UPDATE ot_messages
-        SET reply=?,replied=?
-        WHERE id=? AND receiver=?
-        AND reply IS NULL
-    """, (text, ts(), message_id, uid))
-
-    clear_state(uid)
-
-    if result.rowcount != 1:
-        return
-
-    await notify(
-        item["sender"],
-        "💬 <b>Тебе ответили!</b>\n\n"
-        f"От страницы: {esc(user(uid)['name'])}\n\n"
-        f"{esc(text)}"
-    )
-
-    await message.answer(
-        "✅ Ответ сохранён.",
-        reply_markup=kb(
-            [btn("💌 Входящие", "inbox:0")],
-            [btn("🏠 Главная", "home")]
-        )
-    )
-
-
-# ============================================================
-# ЖАЛОБЫ И БЛОКИРОВКИ
-# ============================================================
-
-async def message_action(target, uid, action, mid):
-    item = row("""
-        SELECT * FROM ot_messages
-        WHERE id=? AND receiver=?
-        AND deleted=0
-    """, (mid, uid))
-
-    if not item:
-        await inbox(target, uid)
-        return
-
-    if action == "delete":
-        sql("""
-            UPDATE ot_messages
-            SET deleted=1
-            WHERE id=? AND receiver=?
-        """, (mid, uid))
-
-        await inbox(target, uid)
-        return
-
-    if action in {"block", "report"}:
-        sql("""
-            INSERT OR IGNORE INTO ot_blocks(
-                owner,blocked,created
-            ) VALUES(?,?,?)
-        """, (uid, item["sender"], ts()))
-
-    if action == "report":
-        result = sql("""
-            INSERT OR IGNORE INTO ot_reports(
-                reporter,message_id,created
-            ) VALUES(?,?,?)
-        """, (uid, mid, ts()))
-
-        if result.rowcount == 1:
-            await notify(
-                OWNER_ID,
-                "🚨 <b>Новая жалоба</b>\n\n"
-                f"Сообщение №{mid}\n"
-                "Проверь очередь модерации.",
-                kb([btn("🚨 Жалобы", "adm_reports")]),
-                force=True
-            )
-
-        text = (
-            "✅ Жалоба зарегистрирована.\n"
-            "Отправитель заблокирован."
-        )
-
-    else:
-        text = "🚫 Отправитель заблокирован."
-
-    await screen(
-        target,
-        text,
-        kb(back("inbox:0"))
-    )
-
-
-# ============================================================
-# СОЦИАЛЬНЫЙ ПОРТРЕТ
-# ============================================================
-
-async def start_vote(target, uid, token):
-    person = public_user(token)
-
-    if (
-        not person
-        or not person["votes_enabled"]
-        or person["id"] == uid
-        or blocked_between(uid, person["id"])
-    ):
-        await screen(
-            target,
-            "Оставить мнение сейчас нельзя.",
-            kb([btn("🏠 Главная", "home")])
-        )
-        return
-
-    existing = row("""
-        SELECT 1 FROM ot_votes
-        WHERE owner=? AND voter=?
-    """, (person["id"], uid))
-
-    if existing:
-        await screen(
-            target,
-            "✅ Ты уже оставил своё мнение.",
-            kb(
-                [btn("🪞 Мой портрет", "portrait")],
-                [btn("🏠 Главная", "home")]
-            )
-        )
-        return
-
-    data = {
-        "owner": person["id"],
-        "choices": [],
-        "session": secrets.token_hex(4)
-    }
-
-    set_state(uid, "vote", data)
-
-    await vote_screen(target, uid, data)
-
-
-async def vote_screen(target, uid, data):
-    person = user(data["owner"])
-
-    if not person:
-        return
-
-    selected = data["choices"]
-
-    session = data["session"]
-
-    lines = []
-    line = []
-
-    for key, title in QUALITIES.items():
-        text = (
-            "✅ " + title
-            if key in selected else title
-        )
-
-        line.append(
-            btn(text, f"quality:{session}:{key}")
-        )
-
-        if len(line) == 2:
-            lines.append(line)
-            line = []
-
-    if line:
-        lines.append(line)
-
-    if len(selected) == 3:
-        lines.append([
-            btn(
-                "💜 Отправить мнение",
-                f"voteconfirm:{session}"
-            )
-        ])
-
-    lines.append([
-        btn("❌ Отменить", "home")
-    ])
-
-    await screen(
-        target,
-        "🪞 <b>Социальный портрет</b>\n\n"
-        f"Какими качествами обладает "
-        f"<b>{esc(person['name'])}</b>?\n\n"
-        "Выбери ровно три качества.\n\n"
-        f"{progress(len(selected), 3, 3)} "
-        f"{len(selected)} из 3",
-        kb(*lines)
-    )
-
-
-async def select_quality(target, uid, session, key):
-    state, data = get_state(uid)
-
-    if (
-        state != "vote"
-        or data["session"] != session
-        or key not in QUALITIES
-    ):
-        return
-
-    choices = data["choices"]
-
-    if key in choices:
-        choices.remove(key)
-
-    elif len(choices) < 3:
-        choices.append(key)
-
-    set_state(uid, "vote", data)
-
-    await vote_screen(target, uid, data)
-
-
-async def confirm_vote(target, uid, session):
-    state, data = get_state(uid)
-
-    if state != "vote" or data["session"] != session:
-        return
-
-    selected = data["choices"]
-
-    if (
-        len(selected) != 3
-        or len(set(selected)) != 3
-        or any(key not in QUALITIES for key in selected)
-    ):
-        return
-
-    owner = data["owner"]
-    person = user(owner)
-
-    if (
-        not person
-        or person["blocked"]
-        or not person["published"]
-        or not person["votes_enabled"]
-        or blocked_between(uid, owner)
-        or owner == uid
-    ):
-        clear_state(uid)
-        return
-
-    with transaction():
-        result = sql("""
-            INSERT OR IGNORE INTO ot_votes(
-                owner,voter,choices,created
-            ) VALUES(?,?,?,?)
-        """, (
-            owner,
-            uid,
-            json.dumps(selected),
-            ts()
-        ))
-
-        clear_state(uid)
-
-        if result.rowcount == 1:
-            mark_action(uid, "vote")
-
-    if result.rowcount == 1:
-        total = vote_count(owner)
-
-        if total == MIN_VOTES or total % 5 == 0:
-            await notify(
-                owner,
-                "🪞 <b>Твой портрет обновился!</b>\n\n"
-                f"Получено мнений: {total}",
-                kb([
-                    btn("📊 Посмотреть", "portrait")
-                ])
-            )
-
-    await screen(
-        target,
-        "💜 <b>Спасибо за мнение!</b>\n\n"
-        "А каким человеком друзья считают тебя?\n"
-        "Создай свой социальный портрет.",
-        kb(
-            [
-                btn("🪞 Создать мой портрет", "portrait")
-            ],
-            [btn("🏠 Главная", "home")]
-        )
-    )
-
-
-def portrait_results(uid):
-    data = rows("""
-        SELECT choices FROM ot_votes
-        WHERE owner=?
-    """, (uid,))
-
-    count = len(data)
-
-    results = {
-        key: 0 for key in QUALITIES
-    }
-
-    for item in data:
-        for key in json.loads(item["choices"]):
-            if key in results:
-                results[key] += 1
-
-    ranking = sorted(
-        results.items(),
-        key=lambda pair: pair[1],
-        reverse=True
-    )
-
-    return count, ranking
-
-
-async def portrait(target, uid):
-    person = user(uid)
-
-    if not person["published"]:
-        await publish_menu(target, uid)
-        return
-
-    total, ranking = portrait_results(uid)
-
-    text = (
-        "🪞 <b>Мой социальный портрет</b>\n\n"
-        f"👥 Получено мнений: {total}\n\n"
-    )
-
-    if total < MIN_VOTES:
-        text += (
-            f"{progress(total, MIN_VOTES)}\n\n"
-            f"Для формирования портрета нужно "
-            f"минимум {MIN_VOTES} мнения.\n\n"
-            "Поделись персональной ссылкой."
-        )
-
-    else:
-        for key, count in ranking[:7]:
-            if count == 0:
-                continue
-
-            percent = round(count / total * 100)
-
-            text += (
-                f"{QUALITIES[key]} — {percent}%\n"
-                f"{progress(percent, 100)}\n\n"
-            )
-
-        text += (
-            "Это мнение ответивших участников, "
-            "а не психологическая диагностика."
-        )
-
-    await screen(
-        target,
-        text,
-        kb(
-            [
-                btn("🚀 Получить мнения", "share:p")
-            ],
-            [
-                btn("🖼 Карточка для истории", "card")
-            ],
-            [btn("🏠 Главная", "home")]
-        )
-    )
-
-
-# ============================================================
-# ПРОФИЛЬ И СТАТИСТИКА
-# ============================================================
-
-async def stats_menu(target, uid):
-    all_visitors = visitors(uid)
-
-    seven_days = ts() - 7 * 86400
-
-    weekly = val("""
-        SELECT COUNT(DISTINCT visitor)
-        FROM ot_visits
-        WHERE owner=? AND created>=?
-    """, (uid, seven_days))
-
-    answers = received(uid)
-    votes = vote_count(uid)
-
-    invited = val("""
-        SELECT COUNT(*) FROM ot_users
-        WHERE referrer=?
-    """, (uid,))
-
-    active = referrals(uid)
-
-    conversion = (
-        active / invited * 100
-        if invited else 0
-    )
-
-    await screen(
-        target,
-        "📊 <b>Моя статистика</b>\n\n"
-        f"👀 Уникальных посетителей: {all_visitors}\n"
-        f"📅 За 7 дней: {weekly}\n"
-        f"💌 Получено сообщений: {answers}\n"
-        f"🪞 Оставлено мнений: {votes}\n\n"
-        f"👥 Приглашено новых пользователей: {invited}\n"
-        f"✅ Активных друзей: {active}\n"
-        f"📈 Активация: {conversion:.1f}%\n\n"
-        "Учитываются переходы пользователей "
-        "в Telegram по персональным ссылкам.",
-        kb(
-            [btn("🚀 Поделиться", "links")],
-            [btn("🏠 Главная", "home")]
-        )
-    )
-
-
-async def profile(target, uid):
-    item = user(uid)
-
-    count = referrals(uid)
-
-    title = "🌱 Новичок"
-
-    for threshold, name in ACHIEVEMENTS:
-        if count >= threshold:
-            title = name
-
-    published = (
-        "🟢 Открыта"
-        if item["published"]
-        else "🔴 Закрыта"
-    )
-
-    await screen(
-        target,
-        "👤 <b>Мой профиль</b>\n\n"
-        f"💜 {esc(item['name'])}\n"
-        f"🆔 <code>{uid}</code>\n\n"
-        f"🏆 {title}\n"
-        f"👥 Активных друзей: {count}\n"
-        f"💌 Получено сообщений: {received(uid)}\n"
-        f"🪞 Получено мнений: {vote_count(uid)}\n"
-        f"🌐 Страница: {published}\n\n"
-        f"📅 Регистрация: "
-        f"{date_text(item['created'])}",
-        kb(
-            [
-                btn("✏️ Изменить имя", "rename"),
-                btn("🔗 Ссылка", "links")
-            ],
-            [
-                btn("🏆 Достижения", "rewards"),
-                btn("⚙️ Настройки", "settings")
-            ],
-            [btn("🏠 Главная", "home")]
-        )
-    )
-
-
-async def rewards_menu(target, uid):
-    count = referrals(uid)
-
-    text = (
-        "🏆 <b>Мои достижения</b>\n\n"
-        f"👥 Активных друзей: {count}\n\n"
-    )
-
-    next_goal = None
-
-    for threshold, title in ACHIEVEMENTS:
-        icon = "✅" if count >= threshold else "🔒"
-
-        text += f"{icon} {threshold} — {title}\n"
-
-        if count < threshold and next_goal is None:
-            next_goal = threshold
-
-    if next_goal:
-        text += (
-            f"\n{progress(count, next_goal)}\n"
-            f"До следующего достижения: "
-            f"{next_goal - count}"
-        )
-
-    text += (
-        "\n\nАктивным считается новый пользователь, "
-        "который создал страницу, выполнил действие "
-        "и вернулся в другой день."
-    )
-
-    await screen(
-        target,
-        text,
-        kb(
-            [btn("🚀 Пригласить друзей", "links")],
-            [btn("🏠 Главная", "home")]
-        )
-    )
-
-
-# ============================================================
-# НАСТРОЙКИ
-# ============================================================
-
-async def settings_menu(target, uid):
-    clear_state(uid)
-
-    item = user(uid)
-
-    def icon(name):
-        return "✅" if item[name] else "❌"
-
-    lines = [
-        [
-            btn(
-                f"{icon('notifications')} Уведомления",
-                "toggle:notifications"
-            )
-        ],
-        [
-            btn(
-                f"{icon('messages_enabled')} Сообщения",
-                "toggle:messages_enabled"
-            )
-        ],
-        [
-            btn(
-                f"{icon('votes_enabled')} Мнения",
-                "toggle:votes_enabled"
-            )
-        ],
-        [btn("✏️ Изменить имя", "rename")],
-        [btn("🔄 Заменить ссылку", "rotate")],
-        [
-            btn(
-                "🔒 Закрыть страницу"
-                if item["published"] else
-                "💜 Открыть страницу",
-                "unpublish"
-                if item["published"] else
-                "publish"
-            )
-        ]
-    ]
-
-    if SUPPORT and SUPPORT != "your_username":
-        lines.append([
-            url_btn(
-                "💬 Поддержка",
-                f"https://t.me/{SUPPORT}"
-            )
-        ])
-
-    lines.append([btn("🏠 Главная", "home")])
-
-    await screen(
-        target,
-        "⚙️ <b>Настройки</b>\n\n"
-        "Управляй своей страницей и уведомлениями.\n"
-        "При замене ссылки старый адрес "
-        "перестанет работать.",
-        kb(*lines)
-    )
-
-
-# ============================================================
-# ГЕНЕРАЦИЯ КАРТОЧЕК
-# ============================================================
-
-def find_font(size):
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/"
-        "DejaVuSans-Bold.ttf",
-
-        "/usr/share/fonts/truetype/liberation2/"
-        "LiberationSans-Bold.ttf",
-
-        str(BASE / "font.ttf")
-    ]
-
-    for path in candidates:
-        if Path(path).exists():
-            return ImageFont.truetype(path, size)
-
-    raise RuntimeError(
-        "На сервере отсутствует шрифт с кириллицей"
-    )
-
-
-def create_story_card(name, url, total, ranking):
-    width = 1080
-    height = 1920
-
-    image = Image.new(
-        "RGB", (width, height), "#281044"
-    )
-
-    draw = ImageDraw.Draw(image)
-
-    for y in range(height):
-        ratio = y / height
-
-        color = (
-            int(47 + 52 * ratio),
-            int(20 + 14 * ratio),
-            int(85 + 82 * ratio)
-        )
-
-        draw.line(
-            (0, y, width, y),
-            fill=color
-        )
-
-    draw.rounded_rectangle(
-        (55, 85, 1025, 1835),
-        radius=65,
-        fill="#361958",
-        outline="#B889FF",
-        width=4
-    )
-
-    title_font = find_font(64)
-    name_font = find_font(54)
-    normal_font = find_font(38)
-    small_font = find_font(30)
-
-    def centered(text, y, font, color="#FFFFFF"):
-        box = draw.textbbox(
-            (0, 0), text, font=font
-        )
-
-        text_width = box[2] - box[0]
-
-        draw.text(
-            ((width - text_width) / 2, y),
-            text,
-            font=font,
-            fill=color
-        )
-
-    centered(
-        "ОТКРОВЕННО",
-        165,
-        title_font,
-        "#D7B8FF"
-    )
-
-    safe_name = "".join(
-        c for c in name
-        if c.isalnum() or c in " -_."
-    )[:20]
-
-    centered(
-        safe_name or "Моя страница",
-        310,
-        name_font
-    )
-
-    if total >= MIN_VOTES:
-        centered(
-            "КАКИМ МЕНЯ ВИДЯТ?",
-            460,
-            normal_font
-        )
-
-        y = 600
-
-        for key, count in ranking[:4]:
-            if count <= 0:
-                continue
-
-            label = QUALITIES[key].split(" ", 1)[1]
-
-            percent = round(count / total * 100)
-
-            draw.text(
-                (135, y),
-                f"{label} — {percent}%",
-                font=normal_font,
-                fill="white"
-            )
-
-            draw.rounded_rectangle(
-                (135, y + 65, 945, y + 88),
-                radius=10,
-                fill="#593C78"
-            )
-
-            if percent > 0:
-                draw.rounded_rectangle(
-                    (
-                        135,
-                        y + 65,
-                        135 + int(810 * percent / 100),
-                        y + 88
-                    ),
-                    radius=10,
-                    fill="#CC98FF"
-                )
-
-            y += 125
-
-    else:
-        centered(
-            "СКАЖИ МНЕ ТО,",
-            560,
-            normal_font
-        )
-
-        centered(
-            "ЧТО ДАВНО ХОТЕЛ",
-            635,
-            normal_font
-        )
-
-        centered(
-            "СКАЗАТЬ",
-            710,
-            normal_font
-        )
-
-        centered(
-            "Я не увижу твоё имя.",
-            880,
-            small_font,
-            "#D7B8FF"
-        )
-
-    centered(
-        "Оставь своё мнение",
-        1130,
-        normal_font
-    )
-
-    qr = qrcode.QRCode(
-        version=None,
-        error_correction=(
-            qrcode.constants.ERROR_CORRECT_M
-        ),
-        box_size=10,
-        border=4
-    )
-
-    qr.add_data(url)
-    qr.make(fit=True)
-
-    qr_image = qr.make_image(
-        fill_color="#241037",
-        back_color="white"
-    ).convert("RGB")
-
-    qr_image = qr_image.resize(
-        (390, 390),
-        Image.Resampling.NEAREST
-    )
-
-    image.paste(
-        qr_image,
-        ((width - 390) // 2, 1250)
-    )
-
-    centered(
-        "Отсканируй QR-код",
-        1690,
-        small_font,
-        "#D7B8FF"
-    )
-
-    buffer = io.BytesIO()
-
-    image.save(
-        buffer,
-        format="JPEG",
-        quality=90,
-        optimize=True
-    )
-
-    return buffer.getvalue()
-
-
-async def send_card(target, uid):
-    item = user(uid)
-
-    if not item["published"]:
-        await publish_menu(target, uid)
-        return
-
-    if not GRAPHICS_AVAILABLE:
-        await screen(
-            target,
-            "Генерация изображений недоступна. "
-            "Проверь установку Pillow и qrcode.",
-            kb(back("links"))
-        )
-        return
-
-    last = LAST_CARD.get(uid, 0)
-
-    if time.monotonic() - last < 45:
-        await screen(
-            target,
-            "Новая карточка будет доступна "
-            "через 45 секунд.",
-            kb(back("links"))
-        )
-        return
-
-    LAST_CARD[uid] = time.monotonic()
-
-    total, ranking = portrait_results(uid)
-
-    url = deep(item["token"], "p")
-
-    try:
-        async with GRAPHICS_LOCK:
-            image = await asyncio.to_thread(
-                create_story_card,
-                item["name"],
-                url,
-                total,
-                ranking
-            )
-
-        await bot.send_photo(
-            uid,
-            BufferedInputFile(
-                image,
-                filename="otkrovenno.jpg"
-            ),
-            caption=(
-                "💜 Твоя карточка готова!\n\n"
-                "Сохрани её и опубликуй "
-                "в социальных сетях.\n\n"
-                f"🔗 <code>{esc(url)}</code>"
-            ),
-            reply_markup=kb(
-                [btn("🔗 Мои ссылки", "links")],
-                [btn("🏠 Главная", "home")]
-            )
-        )
-
-    except Exception as exc:
-        log.warning(
-            "Ошибка создания карточки: %s",
-            type(exc).__name__
-        )
-
-        await screen(
-            target,
-            "Не удалось создать карточку. "
-            "Проверь наличие кириллического "
-            "шрифта на сервере.",
-            kb(back("links"))
-        )
-
-
-# ============================================================
-# ЮMONEY — ДИАГНОСТИКА КОШЕЛЬКА
-# ============================================================
-
-WALLET = {
-    "ok": False,
-    "status": "Не проверялся",
-    "balance": "—",
-    "checked": 0
-}
-
-WALLET_LOCK = asyncio.Lock()
-
-
-class WalletError(Exception):
-    pass
-
-
-async def ym_request(method, data=None):
-    if not YM_TOKEN:
-        raise WalletError("Не указан OAuth-токен")
-
-    headers = {
-        "Authorization": "Bearer " + YM_TOKEN,
-        "Accept": "application/json"
-    }
-
-    try:
-        async with HTTP.post(
-            "https://yoomoney.ru/api/" + method,
-            headers=headers,
-            data=data or {},
-            allow_redirects=False
-        ) as response:
-
-            if response.status == 401:
-                raise WalletError(
-                    "HTTP 401 — токен отклонён"
-                )
-
-            if response.status == 403:
-                raise WalletError(
-                    "HTTP 403 — нет разрешений"
-                )
-
-            if response.status == 429:
-                raise WalletError(
-                    "HTTP 429 — превышен лимит запросов"
-                )
-
-            if response.status != 200:
-                raise WalletError(
-                    f"HTTP {response.status}"
-                )
-
-            result = await response.json(
-                content_type=None,
-                loads=lambda text: json.loads(
-                    text,
-                    parse_float=Decimal
-                )
-            )
-
-    except WalletError:
-        raise
-
-    except (
-        aiohttp.ClientError,
-        asyncio.TimeoutError,
-        ValueError
-    ):
-        raise WalletError("Ошибка соединения с ЮMoney")
-
-    if not isinstance(result, dict):
-        raise WalletError("Некорректный ответ API")
-
-    if result.get("error"):
-        code = str(result["error"])
-
-        if code == "invalid_token":
-            raise WalletError("Недействительный токен")
-
-        if code == "insufficient_scope":
-            raise WalletError(
-                "Недостаточно разрешений OAuth"
-            )
-
-        raise WalletError("Ошибка API кошелька")
-
-    return result
-
-
-async def check_wallet():
-    async with WALLET_LOCK:
-        WALLET["checked"] = ts()
-
-        if not YM_ENABLED:
-            WALLET["ok"] = False
-            WALLET["status"] = "Отключён"
-            return
-
-        try:
-            info = await ym_request("account-info")
-
-            if str(info.get("account")) != YM_WALLET:
-                raise WalletError(
-                    "Номер кошелька не совпадает с токеном"
-                )
-
-            balance = Decimal(
-                str(info["balance"])
-            )
-
-            if not balance.is_finite():
-                raise WalletError(
-                    "Некорректный баланс"
-                )
-
-            history = await ym_request(
-                "operation-history",
-                {
-                    "type": "deposition",
-                    "records": "3"
-                }
-            )
-
-            if not isinstance(
-                history.get("operations"), list
-            ):
-                raise WalletError(
-                    "Нет доступа к истории операций"
-                )
-
-            WALLET["ok"] = True
-            WALLET["balance"] = f"{balance:.2f} ₽"
-            WALLET["status"] = "Подключён"
-
-            log.info("ЮMoney: подключение успешно")
-
-        except (
-            WalletError,
-            InvalidOperation,
-            KeyError
-        ) as exc:
-
-            WALLET["ok"] = False
-            WALLET["balance"] = "—"
-
-            WALLET["status"] = (
-                str(exc)
-                if isinstance(exc, WalletError)
-                else "Ошибка формата данных кошелька"
-            )
-
-            log.warning(
-                "ЮMoney: %s",
-                WALLET["status"]
-            )
-
-
-async def wallet_loop():
-    while True:
-        try:
-            await check_wallet()
-
-        except asyncio.CancelledError:
-            raise
-
-        except Exception:
-            log.exception("Ошибка проверки ЮMoney")
-
-        delay = (
-            YM_INTERVAL
-            if WALLET["ok"] else 1800
-        )
-
-        await asyncio.sleep(delay)
-
-
-def wallet_mask():
-    if len(YM_WALLET) < 10:
-        return "Не настроен"
-
-    return (
-        YM_WALLET[:5]
-        + "••••••"
-        + YM_WALLET[-4:]
-    )
-
-
-async def wallet_menu(target):
-    status = "🟢" if WALLET["ok"] else "🔴"
-
-    await screen(
-        target,
-        "💳 <b>Мой ЮMoney</b>\n\n"
-        f"👛 {wallet_mask()}\n"
-        f"💰 Баланс: {esc(WALLET['balance'])}\n"
-        f"{status} {esc(WALLET['status'])}\n"
-        f"🕐 Проверка: {date_text(WALLET['checked'])}\n\n"
-        "🛍 Коммерческие платежи: не подключены.\n\n"
-        "Баланс кошелька не является "
-        "выручкой проекта.",
-        kb(
-            [btn("🔄 Проверить", "adm_wallet_check")],
-            back("admin")
-        )
-    )
-
-
-# ============================================================
-# АДМИНИСТРАТИВНАЯ ПАНЕЛЬ
-# ============================================================
-
-def admin_statistics():
-    total = val(
-        "SELECT COUNT(*) FROM ot_users"
-    )
-
-    active = val("""
-        SELECT COUNT(*) FROM ot_users
-        WHERE seen>=?
-    """, (day_start(),))
-
-    registered = val("""
-        SELECT COUNT(*) FROM ot_users
-        WHERE created>=?
-    """, (day_start(),))
-
-    pages = val("""
-        SELECT COUNT(*) FROM ot_users
-        WHERE published=1 AND blocked=0
-    """)
-
-    messages = val("""
-        SELECT COUNT(*) FROM ot_messages
-    """)
-
-    day_messages = val("""
-        SELECT COUNT(*) FROM ot_messages
-        WHERE created>=?
-    """, (day_start(),))
-
-    votes = val(
-        "SELECT COUNT(*) FROM ot_votes"
-    )
-
-    invited = val("""
-        SELECT COUNT(*) FROM ot_users
-        WHERE referrer IS NOT NULL
-    """)
-
-    activated = val("""
-        SELECT COUNT(*) FROM ot_users
-        WHERE referrer IS NOT NULL
-        AND active=1 AND blocked=0
-    """)
-
-    reports = val("""
-        SELECT COUNT(*) FROM ot_reports
-        WHERE status='new'
-    """)
-
-    conversion = (
-        activated / invited * 100
-        if invited else 0
-    )
-
-    return (
-        "👑 <b>Откровенно | Бизнес-центр</b>\n\n"
-        "👥 <b>Аудитория</b>\n"
-        f"Всего: {number(total)}\n"
-        f"Сегодня онлайн: {number(active)}\n"
-        f"Новых сегодня: {number(registered)}\n"
-        f"Создано страниц: {number(pages)}\n\n"
-        "💌 <b>Активность</b>\n"
-        f"Сообщений: {number(messages)}\n"
-        f"Сегодня: {number(day_messages)}\n"
-        f"Мнений: {number(votes)}\n\n"
-        "🚀 <b>Распространение</b>\n"
-        f"Приглашено: {number(invited)}\n"
-        f"Активировано: {number(activated)}\n"
-        f"Активация: {conversion:.1f}%\n\n"
-        "💰 <b>Финансы</b>\n"
-        f"ЮMoney: {esc(WALLET['balance'])}\n"
-        "Продажи: не подключены\n"
-        f"Цель: {number(MONTHLY_TARGET)} ₽\n\n"
-        f"🚨 Жалоб: {reports}"
-    )
-
-
-async def admin_menu(target):
-    await screen(
-        target,
-        admin_statistics(),
-        kb(
-            [
-                btn("📊 Обновить", "admin"),
-                btn("💳 ЮMoney", "adm_wallet")
-            ],
-            [
-                btn("🚨 Жалобы", "adm_reports"),
-                btn("🚀 Рефералы", "adm_refs")
-            ],
-            [
-                btn("🖥 Сервер", "adm_server"),
-                btn("💾 Бэкап", "adm_backup")
-            ],
-            [btn("🏠 Главная", "home")]
-        )
-    )
-
-
-async def admin_referrals(target):
-    data = rows("""
-        SELECT
-            p.name AS name,
-            COUNT(c.id) AS total
-        FROM ot_users p
-        JOIN ot_users c
-            ON c.referrer=p.id
-        WHERE c.active=1
-        AND c.blocked=0
-        AND p.blocked=0
-        GROUP BY p.id
-        ORDER BY total DESC
-        LIMIT 15
-    """)
-
-    text = "🚀 <b>Лучшие распространители</b>\n\n"
-
-    if not data:
-        text += "Активных рефералов пока нет."
-
-    for i, item in enumerate(data, 1):
-        text += (
-            f"{i}. {esc(item['name'])} "
-            f"— {item['total']}\n"
-        )
-
-    await screen(
-        target,
-        text,
-        kb(back("admin"))
-    )
-
-
-async def admin_reports(target):
-    item = row("""
-        SELECT
-            r.id AS report_id,
-            m.body,
-            m.sender,
-            m.created
-        FROM ot_reports r
-        JOIN ot_messages m
-            ON m.id=r.message_id
-        WHERE r.status='new'
-        ORDER BY r.id
-        LIMIT 1
-    """)
-
-    if not item:
-        await screen(
-            target,
-            "✅ Необработанных жалоб нет.",
-            kb(back("admin"))
-        )
-        return
-
-    report_id = item["report_id"]
-
-    await screen(
-        target,
-        "🚨 <b>Очередь модерации</b>\n\n"
-        f"Жалоба №{report_id}\n"
-        f"Дата: {date_text(item['created'])}\n\n"
-        f"{esc(item['body'])}",
-        kb(
-            [
-                btn(
-                    "🚫 Заблокировать нарушителя",
-                    f"adm_ban:{report_id}"
-                )
-            ],
-            [
-                btn(
-                    "✅ Закрыть жалобу",
-                    f"adm_close:{report_id}"
-                )
-            ],
-            back("admin")
-        )
-    )
-
-
-async def resolve_report(target, report_id, ban):
-    item = row("""
-        SELECT r.*,m.sender
-        FROM ot_reports r
-        JOIN ot_messages m
-            ON m.id=r.message_id
-        WHERE r.id=? AND r.status='new'
-    """, (report_id,))
-
-    if item:
-        with transaction():
-            if ban and item["sender"] != OWNER_ID:
-                sql("""
-                    UPDATE ot_users
-                    SET blocked=1,published=0
-                    WHERE id=?
-                """, (item["sender"],))
-
-            sql("""
-                UPDATE ot_reports
-                SET status=?
-                WHERE id=?
-            """, (
-                "banned" if ban else "closed",
-                report_id
-            ))
-
-    await admin_reports(target)
-
-
-def server_info():
-    disk = shutil.disk_usage(BASE)
-
-    memory = "Не определено"
-
-    try:
-        lines = Path(
-            "/proc/self/status"
-        ).read_text().splitlines()
-
-        for line in lines:
-            if line.startswith("VmRSS:"):
-                memory = (
-                    f"{int(line.split()[1]) / 1024:.1f} МБ"
-                )
-                break
-
-    except OSError:
+    except Exception:
         pass
 
-    db_size = 0
-
-    for suffix in ("", "-wal", "-shm"):
-        path = Path(str(DB_PATH) + suffix)
-
-        if path.exists():
-            db_size += path.stat().st_size
-
-    return (
-        "🖥 <b>Состояние сервера</b>\n\n"
-        f"📦 Версия: {VERSION}\n"
-        f"🧠 Память процесса: {memory}\n"
-        f"💾 Размер базы: {db_size / 1024**2:.2f} МБ\n"
-        f"📀 Свободно: {disk.free / 1024**3:.2f} ГБ\n"
-        f"🌐 Сайт: {'включён' if WEB_ENABLED else 'выключен'}\n"
-        f"🖼 Графика: {'доступна' if GRAPHICS_AVAILABLE else 'нет'}"
-    )
-
-
-# ============================================================
-# РЕЗЕРВНЫЕ КОПИИ
-# ============================================================
-
-def create_backup():
-    name = (
-        "otkrovenno_"
-        + now().strftime("%Y%m%d_%H%M%S_%f")
-        + ".db"
-    )
-
-    path = BACKUPS / name
-
-    source = sqlite3.connect(DB_PATH)
-    destination = sqlite3.connect(path)
-
-    try:
-        source.backup(destination)
-
-        result = destination.execute(
-            "PRAGMA quick_check"
-        ).fetchone()
-
-        if not result or result[0] != "ok":
-            raise RuntimeError(
-                "Ошибка проверки резервной копии"
+    if CFG.owner_id:
+        try:
+            await bot.send_message(
+                CFG.owner_id,
+                f"💰 <b>Новая оплата #{order['id']}</b>\n"
+                f"Пользователь: <code>{order['uid']}</code>\n"
+                f"Товар: {desc} ({order['price_rub']} ₽)",
             )
-
-    finally:
-        destination.close()
-        source.close()
-
-    cutoff = ts() - BACKUP_KEEP * 86400
-
-    for old in BACKUPS.glob("otkrovenno_*.db"):
-        if old.stat().st_mtime < cutoff:
-            old.unlink(missing_ok=True)
-
-    return path
+        except Exception:
+            pass
 
 
-# ============================================================
-# АВТОПИЛОТ
-# ============================================================
+async def wallet_loop(bot: Bot) -> None:
+    await asyncio.sleep(10)
+    while True:
+        sleep_sec = CFG.ym_interval
+        try:
+            if CFG.ym_enabled and YM.diagnose_token()[0]:
+                recent_pending = DB.get_pending_payments(since_ts=now_ts() - 1800)
+                if recent_pending:
+                    credited, err = await YM.scan_recent_payments()
+                    if err:
+                        log.warning("YooMoney scan error: %s", err)
+                        sleep_sec = 600
+                    else:
+                        for order in credited:
+                            await notify_paid_order(bot, order)
+                        sleep_sec = 25 if DB.get_pending_payments(since_ts=now_ts() - 1800) else CFG.ym_interval
+        except Exception as e:
+            log.exception("wallet_loop error: %s", e)
+            sleep_sec = 600
+        await asyncio.sleep(sleep_sec)
 
-async def autopilot():
+
+async def autopilot_loop(bot: Bot) -> None:
+    last_backup_day = ""
+    last_report_day = ""
+    await asyncio.sleep(15)
     while True:
         try:
-            current = now()
+            now = datetime.now()
+            day = now.strftime("%Y-%m-%d")
 
-            if (
-                current.hour >= DAILY_REPORT_HOUR
-                and setting("daily_report") != today()
-            ):
-                delivered = await notify(
-                    OWNER_ID,
-                    "📊 <b>Ежедневный отчёт</b>\n\n"
-                    + admin_statistics(),
-                    force=True
-                )
+            if now.hour == CFG.backup_hour and last_backup_day != day:
+                p = DB.backup_to(CFG.backups_dir, CFG.backup_keep_days)
+                last_backup_day = day
+                log.info("Daily backup created: %s", p)
 
-                if delivered:
-                    save("daily_report", today())
-
-            if (
-                current.hour >= BACKUP_HOUR
-                and setting("daily_backup") != today()
-            ):
-                await asyncio.to_thread(
-                    create_backup
-                )
-
-                save("daily_backup", today())
-
-            sql("""
-                DELETE FROM ot_states
-                WHERE updated<?
-            """, (ts() - 3600,))
-
-            free_space = shutil.disk_usage(BASE).free
-
-            last_warning = int(
-                setting("disk_warning", "0")
-            )
-
-            if (
-                free_space < 700 * 1024**2
-                and ts() - last_warning > 21600
-            ):
-                await notify(
-                    OWNER_ID,
-                    "⚠️ На сервере осталось "
-                    "меньше 700 МБ свободного места.",
-                    force=True
-                )
-
-                save("disk_warning", ts())
-
-            for mapping in (
-                LAST_CLICK,
-                LAST_CARD
-            ):
-                for key, value in list(mapping.items()):
-                    if time.monotonic() - value > 3600:
-                        mapping.pop(key, None)
-
-        except asyncio.CancelledError:
-            raise
-
-        except Exception:
-            log.exception("Ошибка автопилота")
-
+            if now.hour == CFG.report_hour and last_report_day != day and CFG.owner_id:
+                st = DB.get_admin_stats()
+                last_report_day = day
+                try:
+                    await bot.send_message(
+                        CFG.owner_id,
+                        f"📊 <b>Ежедневный отчёт ({day})</b>\n\n"
+                        f"👥 Пользователей: <b>{st['users_total']}</b> (активных за 24ч: {st['users_24h']})\n"
+                        f"💎 Активных Premium: <b>{st['prem_active']}</b>\n"
+                        f"📩 Сообщений за 24ч: <b>{st['msgs_24h']}</b> (всего: {st['msgs_total']})\n"
+                        f"💳 Оплат всего: <b>{st['paid_cnt']}</b> на <b>{st['paid_sum']:.0f} ₽</b>",
+                    )
+                except Exception as e:
+                    log.warning("Daily report send error: %s", e)
+        except Exception as e:
+            log.exception("autopilot_loop error: %s", e)
         await asyncio.sleep(60)
 
 
-# ============================================================
-# ОБРАБОТКА СООБЩЕНИЙ
-# ============================================================
+# ---------------------------------------------------------------------------
+# Точка входа
+# ---------------------------------------------------------------------------
 
-@dp.message()
-async def message_handler(message: Message):
-    if (
-        message.chat.type != "private"
-        or not message.from_user
-    ):
-        return
+async def main() -> None:
+    global BOT_USERNAME
+    if not CFG.bot_token:
+        raise RuntimeError("Не задан BOT_TOKEN в переменных окружения!")
 
-    uid = message.from_user.id
+    if DefaultBotProperties is not None:
+        bot = Bot(token=CFG.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    else:
+        bot = Bot(token=CFG.bot_token, parse_mode=ParseMode.HTML)
 
-    text = (message.text or "").strip()
+    me = await bot.get_me()
+    BOT_USERNAME = me.username or ""
+    log.info("Started @%s (v%s) | DB: %s", BOT_USERNAME, VERSION, CFG.db_path)
 
-    split = text.split(maxsplit=1)
+    dp = Dispatcher()
+    dp.include_router(router)
 
-    command = (
-        split[0].split("@")[0].lower()
-        if split else ""
-    )
-
-    payload = split[1] if len(split) > 1 else ""
-
-    owner = None
-    kind = None
-
-    if command == "/start" and len(payload) > 2:
-        prefix = payload[:2]
-
-        if prefix in {"u_", "m_", "p_", "c_"}:
-            owner = public_user(payload[2:])
-            kind = prefix[0]
-
-    new = register(
-        message.from_user,
-        owner["id"] if owner else None
-    )
-
-    person = user(uid)
-
-    if person["blocked"] and uid != OWNER_ID:
-        await message.answer(
-            "🚫 Доступ к сервису ограничен."
-        )
-        return
-
-    if command == "/id":
-        await message.answer(
-            f"🆔 Твой Telegram ID:\n<code>{uid}</code>"
-        )
-        return
-
-    if command == "/admin":
-        if uid == OWNER_ID:
-            await admin_menu(message)
-        else:
-            await message.answer("⛔ Нет доступа.")
-        return
-
-    if command == "/wallet":
-        if uid == OWNER_ID:
-            await wallet_menu(message)
-        else:
-            await message.answer("⛔ Нет доступа.")
-        return
-
-    if command in {"/menu", "/cancel"}:
-        await home(message, uid)
-        await activate(uid)
-        return
-
-    if command == "/link":
-        await links_menu(message, uid)
-        return
-
-    if command == "/inbox":
-        await inbox(message, uid)
-        return
-
-    if command == "/start":
-        clear_state(uid)
-
-        if owner and owner["id"] != uid:
-            if blocked_between(uid, owner["id"]):
-                await home(message, uid)
-                return
-
-            record_visit(
-                owner["id"],
-                uid,
-                kind
-            )
-
-            if kind == "m":
-                await write_menu(
-                    message, uid, owner["token"]
-                )
-                return
-
-            if kind == "p":
-                await start_vote(
-                    message, uid, owner["token"]
-                )
-                return
-
-            if kind == "c":
-                await compliments_menu(
-                    message, uid, owner["token"]
-                )
-                return
-
-            await public_profile(
-                message,
-                uid,
-                owner["id"]
-            )
-            return
-
-        if new:
-            await message.answer(
-                "💜 <b>Добро пожаловать "
-                "в Откровенно!</b>\n\n"
-                "Узнай, что о тебе думают люди.\n\n"
-                "💌 Получай анонимные признания\n"
-                "🪞 Создавай социальный портрет\n"
-                "🌹 Получай комплименты\n"
-                "🚀 Делись ссылкой с друзьями\n\n"
-                "Начать можно бесплатно."
-            )
-
-        await home(message, uid)
-        await activate(uid)
-        return
-
-    state, data = get_state(uid)
-
-    if state == "writing":
-        if not text:
-            await message.answer(
-                "Отправь текстовое сообщение."
-            )
-            return
-
-        await deliver(
-            message,
-            uid,
-            data["receiver"],
-            data["category"],
-            text
-        )
-
-        await activate(uid)
-        return
-
-    if state == "reply":
-        await send_reply(
-            message,
-            uid,
-            data["id"],
-            text
-        )
-        return
-
-    if state == "rename":
-        if (
-            not 2 <= len(text) <= 35
-            or "\n" in text
-            or re.search(
-                r"https?://|www\.|t\.me/|@",
-                text,
-                re.IGNORECASE
-            )
-        ):
-            await message.answer(
-                "Используй имя длиной от 2 до 35 "
-                "символов без ссылок."
-            )
-            return
-
-        sql("""
-            UPDATE ot_users
-            SET name=?
-            WHERE id=?
-        """, (text, uid))
-
-        clear_state(uid)
-
-        await profile(message, uid)
-        return
-
-    await home(message, uid)
-
-
-# ============================================================
-# ОБРАБОТКА КНОПОК
-# ============================================================
-
-@dp.callback_query()
-async def callback_handler(c: CallbackQuery):
-    if not c.data or not c.message:
-        return
-
-    if c.message.chat.type != "private":
-        return
-
-    uid = c.from_user.id
-
-    current = time.monotonic()
-
-    if current - LAST_CLICK.get(uid, 0) < 0.3:
-        await c.answer()
-        return
-
-    LAST_CLICK[uid] = current
-
-    register(c.from_user)
-
-    person = user(uid)
-
-    if person["blocked"] and uid != OWNER_ID:
-        await c.answer(
-            "Нет доступа",
-            show_alert=True
-        )
-        return
-
-    parts = c.data.split(":")
-    action = parts[0]
-
-    if (
-        action == "admin"
-        or action.startswith("adm_")
-    ) and uid != OWNER_ID:
-        await c.answer(
-            "Нет доступа",
-            show_alert=True
-        )
-        return
-
-    await c.answer()
-
+    bg_tasks = [
+        asyncio.create_task(wallet_loop(bot)),
+        asyncio.create_task(autopilot_loop(bot)),
+    ]
     try:
-        if action == "home":
-            await home(c, uid)
-
-        elif action == "publish":
-            await publish_menu(c, uid)
-
-        elif action == "publish_yes":
-            await publish_yes(c, uid)
-
-        elif action == "links":
-            await links_menu(c, uid)
-
-        elif action == "share":
-            await share_menu(c, uid, parts[1])
-
-        elif action == "complink":
-            await share_menu(c, uid, "c")
-
-        elif action == "profile":
-            await profile(c, uid)
-
-        elif action == "stats":
-            await stats_menu(c, uid)
-
-        elif action == "rewards":
-            await rewards_menu(c, uid)
-
-        elif action == "settings":
-            await settings_menu(c, uid)
-
-        elif action == "rename":
-            set_state(uid, "rename")
-
-            await screen(
-                c,
-                "✏️ <b>Имя страницы</b>\n\n"
-                "Отправь новое отображаемое имя.\n"
-                "От 2 до 35 символов.",
-                kb(back("settings"))
-            )
-
-        elif action == "toggle":
-            field = parts[1]
-
-            if field in {
-                "notifications",
-                "messages_enabled",
-                "votes_enabled"
-            }:
-                sql(
-                    f"UPDATE ot_users "
-                    f"SET {field}=1-{field} "
-                    "WHERE id=?",
-                    (uid,)
-                )
-
-                await settings_menu(c, uid)
-
-        elif action == "unpublish":
-            sql("""
-                UPDATE ot_users
-                SET published=0
-                WHERE id=?
-            """, (uid,))
-
-            await settings_menu(c, uid)
-
-        elif action == "rotate":
-            await screen(
-                c,
-                "🔄 <b>Заменить ссылку?</b>\n\n"
-                "Все ранее опубликованные ссылки "
-                "перестанут работать.",
-                kb(
-                    [
-                        btn(
-                            "✅ Заменить ссылку",
-                            "rotate_yes"
-                        )
-                    ],
-                    back("settings")
-                )
-            )
-
-        elif action == "rotate_yes":
-            sql("""
-                UPDATE ot_users
-                SET token=?
-                WHERE id=?
-            """, (make_token(), uid))
-
-            await links_menu(c, uid)
-
-        elif action == "write":
-            await write_menu(c, uid, parts[1])
-
-        elif action == "category":
-            await choose_category(
-                c, uid, parts[1], parts[2]
-            )
-
-        elif action == "comp":
-            await compliments_menu(
-                c, uid, parts[1]
-            )
-
-        elif action == "sendcomp":
-            receiver = public_user(parts[1])
-
-            index = int(parts[2])
-
-            if receiver and 0 <= index < len(COMPLIMENTS):
-                await deliver(
-                    c,
-                    uid,
-                    receiver["id"],
-                    "compliment",
-                    COMPLIMENTS[index]
-                )
-
-        elif action == "inbox":
-            await inbox(c, uid, int(parts[1]))
-
-        elif action == "read":
-            await read_message(
-                c, uid, int(parts[1])
-            )
-
-        elif action == "reply":
-            await reply_start(
-                c, uid, int(parts[1])
-            )
-
-        elif action in {
-            "report", "block", "delete"
-        }:
-            await message_action(
-                c, uid, action, int(parts[1])
-            )
-
-        elif action == "vote":
-            await start_vote(c, uid, parts[1])
-
-        elif action == "quality":
-            await select_quality(
-                c, uid, parts[1], parts[2]
-            )
-
-        elif action == "voteconfirm":
-            await confirm_vote(
-                c, uid, parts[1]
-            )
-
-        elif action == "portrait":
-            await portrait(c, uid)
-
-        elif action == "card":
-            await send_card(c, uid)
-
-        elif action == "admin":
-            await admin_menu(c)
-
-        elif action == "adm_wallet":
-            await wallet_menu(c)
-
-        elif action == "adm_wallet_check":
-            if ts() - WALLET["checked"] >= 30:
-                await check_wallet()
-
-            await wallet_menu(c)
-
-        elif action == "adm_reports":
-            await admin_reports(c)
-
-        elif action == "adm_refs":
-            await admin_referrals(c)
-
-        elif action == "adm_ban":
-            await resolve_report(
-                c, int(parts[1]), True
-            )
-
-        elif action == "adm_close":
-            await resolve_report(
-                c, int(parts[1]), False
-            )
-
-        elif action == "adm_server":
-            await screen(
-                c,
-                server_info(),
-                kb(back("admin"))
-            )
-
-        elif action == "adm_backup":
-            path = await asyncio.to_thread(
-                create_backup
-            )
-
-            await screen(
-                c,
-                "💾 <b>Резервная копия создана</b>\n\n"
-                f"<code>{esc(path.name)}</code>",
-                kb(back("admin"))
-            )
-
-        else:
-            await home(c, uid)
-
-        await activate(uid)
-
-    except (
-        ValueError,
-        IndexError,
-        KeyError
-    ):
-        await home(c, uid)
-
-    except TelegramAPIError as exc:
-        log.warning(
-            "Ошибка Telegram: %s",
-            type(exc).__name__
-        )
-
-
-# ============================================================
-# ВЕБ-СЕРВЕР
-# ============================================================
-
-CSS = """
-* {
-    box-sizing: border-box;
-}
-
-body {
-    margin: 0;
-    min-height: 100vh;
-    background: linear-gradient(
-        145deg, #150c25, #351454, #211035
-    );
-    font-family: Arial, sans-serif;
-    color: white;
-}
-
-main {
-    max-width: 560px;
-    margin: auto;
-    padding: 35px 18px;
-}
-
-.logo {
-    font-size: 28px;
-    font-weight: 900;
-    text-align: center;
-    margin-bottom: 35px;
-}
-
-.card {
-    border: 1px solid #67468b;
-    background: #321b4c;
-    border-radius: 28px;
-    padding: 28px;
-    text-align: center;
-    box-shadow: 0 15px 60px #11061b66;
-    margin-bottom: 20px;
-}
-
-.avatar {
-    font-size: 70px;
-    margin-bottom: 15px;
-}
-
-h1 {
-    font-size: 29px;
-    line-height: 1.2;
-    overflow-wrap: anywhere;
-}
-
-p {
-    color: #d9c9ec;
-    font-size: 17px;
-    line-height: 1.55;
-}
-
-.button {
-    display: block;
-    background: linear-gradient(
-        110deg, #8450f5, #ac51df
-    );
-    padding: 17px;
-    color: white;
-    font-size: 17px;
-    font-weight: bold;
-    border-radius: 17px;
-    margin: 12px 0;
-    text-decoration: none;
-    transition: 0.2s;
-}
-
-.button:hover {
-    transform: translateY(-2px);
-}
-
-.secondary {
-    background: #50316d;
-}
-
-small {
-    color: #b399d1;
-    line-height: 1.5;
-}
-
-footer {
-    text-align: center;
-    padding: 25px 10px;
-    color: #a58dbf;
-    font-size: 13px;
-}
-"""
-
-
-def html_page(title, content, status=200):
-    document = f"""
-    <!doctype html>
-    <html lang="ru">
-    <head>
-    <meta charset="utf-8">
-    <meta name="viewport"
-    content="width=device-width, initial-scale=1">
-    <meta name="robots" content="noindex,nofollow">
-    <title>{esc(title)} — Откровенно</title>
-    <style>{CSS}</style>
-    </head>
-    <body>
-
-    <main>
-
-    <div class="logo">
-    💜 Откровенно
-    </div>
-
-    {content}
-
-    <footer>
-    Откровенно · Версия {VERSION}
-    </footer>
-
-    </main>
-
-    </body>
-    </html>
-    """
-
-    return web.Response(
-        text=document,
-        status=status,
-        content_type="text/html",
-        headers={
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-            "X-Frame-Options": "DENY",
-            "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": (
-                "default-src 'none'; "
-                "style-src 'unsafe-inline'; "
-                "frame-ancestors 'none'; "
-                "base-uri 'none'"
-            )
-        }
-    )
-
-
-async def web_home(request):
-    bot_url = f"https://t.me/{USERNAME}"
-
-    return html_page(
-        "Главная",
-        f"""
-        <div class="card">
-
-        <div class="avatar">💜</div>
-
-        <h1>Узнай, что о тебе думают</h1>
-
-        <p>
-        Создай свою персональную страницу.
-        Получай анонимные признания,
-        комплименты и мнения друзей.
-        </p>
-
-        <a class="button" href="{esc(bot_url)}">
-        Создать страницу бесплатно
-        </a>
-
-        </div>
-
-        <div class="card">
-
-        <h2>💌 Анонимные сообщения</h2>
-
-        <p>
-        Задавай вопросы и получай ответы.
-        Имя отправителя не показывается получателю.
-        </p>
-
-        </div>
-
-        <div class="card">
-
-        <h2>🪞 Социальный портрет</h2>
-
-        <p>
-        Узнай, какие качества чаще всего
-        отмечают в тебе друзья.
-        </p>
-
-        </div>
-        """
-    )
-
-
-async def web_profile(request):
-    token = request.match_info["token"]
-
-    person = public_user(token)
-
-    if not person:
-        return html_page(
-            "Недоступно",
-            """
-            <div class="card">
-            <h1>Страница недоступна</h1>
-            <p>Пользователь закрыл или изменил страницу.</p>
-            </div>
-            """,
-            404
-        )
-
-    buttons = ""
-
-    if person["messages_enabled"]:
-        buttons += f"""
-        <a class="button"
-        href="{esc(deep(token, 'm'))}">
-        💌 Написать анонимно
-        </a>
-
-        <a class="button secondary"
-        href="{esc(deep(token, 'c'))}">
-        🌹 Отправить комплимент
-        </a>
-        """
-
-    if person["votes_enabled"]:
-        buttons += f"""
-        <a class="button secondary"
-        href="{esc(deep(token, 'p'))}">
-        🪞 Оставить мнение
-        </a>
-        """
-
-    return html_page(
-        person["name"],
-        f"""
-        <div class="card">
-
-        <div class="avatar">💜</div>
-
-        <h1>{esc(person['name'])}</h1>
-
-        <p>
-        Скажи мне то,
-        что давно хотел сказать.
-        </p>
-
-        {buttons}
-
-        <p>
-        <small>
-        Отправка через Telegram.
-        Получатель не увидит твоё имя.
-        Сервис сохраняет данные отправителя
-        для предотвращения злоупотреблений.
-        </small>
-        </p>
-
-        </div>
-
-        <div class="card">
-
-        <h2>А что думают о тебе?</h2>
-
-        <p>
-        Создай собственную страницу
-        и поделись ссылкой с друзьями.
-        </p>
-
-        <a class="button"
-        href="https://t.me/{esc(USERNAME)}">
-        💜 Создать свою страницу
-        </a>
-
-        </div>
-        """
-    )
-
-
-async def web_health(request):
-    return web.json_response({
-        "status": "ok",
-        "version": VERSION
-    })
-
-
-async def start_web():
-    app = web.Application(
-        client_max_size=64 * 1024
-    )
-
-    app.router.add_get("/", web_home)
-
-    app.router.add_get(
-        "/u/{token}",
-        web_profile
-    )
-
-    app.router.add_get(
-        "/health",
-        web_health
-    )
-
-    runner = web.AppRunner(
-        app,
-        access_log=None
-    )
-
-    await runner.setup()
-
-    site = web.TCPSite(
-        runner,
-        "0.0.0.0",
-        WEB_PORT
-    )
-
-    await site.start()
-
-    log.info(
-        "Веб-сервер запущен на порту %s",
-        WEB_PORT
-    )
-
-    return runner
-
-
-# ============================================================
-# НАСТРОЙКА ОПИСАНИЯ TELEGRAM
-# ============================================================
-
-async def configure_bot():
-    try:
-        await bot.set_my_commands([
-            BotCommand(
-                command="start",
-                description="💜 Начать"
-            ),
-            BotCommand(
-                command="menu",
-                description="🏠 Главное меню"
-            ),
-            BotCommand(
-                command="inbox",
-                description="💌 Входящие сообщения"
-            ),
-            BotCommand(
-                command="link",
-                description="🔗 Моя ссылка"
-            ),
-            BotCommand(
-                command="id",
-                description="🆔 Мой Telegram ID"
-            ),
-            BotCommand(
-                command="cancel",
-                description="❌ Отменить действие"
-            )
-        ])
-
-        await bot.set_my_short_description(
-            short_description=(
-                "💜 Узнай, что о тебе думают! "
-                "Анонимные сообщения, мнения и комплименты."
-            )
-        )
-
-        await bot.set_my_description(
-            description=(
-                "💜 Откровенно\n\n"
-                "О тебе думают больше, чем ты знаешь.\n\n"
-                "💌 Получай анонимные признания\n"
-                "❓ Отвечай на вопросы\n"
-                "🪞 Узнай, каким тебя видят друзья\n"
-                "🌹 Получай комплименты\n"
-                "🖼 Создавай карточки для историй\n"
-                "🚀 Делись своей ссылкой\n\n"
-                "Создай персональную страницу бесплатно!\n\n"
-                "👇 Нажимай «Запустить»"
-            )
-        )
-
-    except TelegramAPIError as exc:
-        log.warning(
-            "Ошибка настройки описания: %s",
-            type(exc).__name__
-        )
-
-
-# ============================================================
-# ЗАПУСК
-# ============================================================
-
-async def main():
-    global bot, USERNAME, HTTP
-
-    if not TOKEN:
-        raise RuntimeError(
-            "Не указан BOT_TOKEN"
-        )
-
-    if OWNER_ID <= 0:
-        raise RuntimeError(
-            "Необходимо указать OWNER_ID"
-        )
-
-    if WEB_ENABLED:
-        if (
-            not WEB_URL.startswith("https://")
-            or WEB_URL == "https://example.ru"
-        ):
-            raise RuntimeError(
-                "Укажите реальный HTTPS-адрес WEB_URL"
-            )
-
-    bot = Bot(
-        token=TOKEN,
-        default=DefaultBotProperties(
-            parse_mode=ParseMode.HTML
-        )
-    )
-
-    HTTP = aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(
-            total=30
-        )
-    )
-
-    tasks = []
-
-    runner = None
-
-    try:
-        info = await bot.get_me()
-
-        USERNAME = info.username
-
-        log.info(
-            "Откровенно %s запускается",
-            VERSION
-        )
-
-        log.info(
-            "Telegram-бот: @%s",
-            USERNAME
-        )
-
-        log.info(
-            "База данных: %s",
-            DB_PATH
-        )
-
-        await configure_bot()
-
-        await bot.delete_webhook(
-            drop_pending_updates=False
-        )
-
-        if WEB_ENABLED:
-            runner = await start_web()
-
-        tasks.append(
-            asyncio.create_task(
-                autopilot()
-            )
-        )
-
-        if YM_ENABLED:
-            tasks.append(
-                asyncio.create_task(
-                    wallet_loop()
-                )
-            )
-
-        log.info("Бот Откровенно запущен")
-
-        await dp.start_polling(
-            bot,
-            allowed_updates=(
-                dp.resolve_used_update_types()
-            ),
-            close_bot_session=False
-        )
-
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
-        for task in tasks:
-            task.cancel()
-
-        if tasks:
-            await asyncio.gather(
-                *tasks,
-                return_exceptions=True
-            )
-
-        if runner:
-            await runner.cleanup()
-
-        if HTTP:
-            await HTTP.close()
-
-        if bot:
-            await bot.session.close()
-
-        db.close()
-
-        log.info("Откровенно остановлен")
+        for t in bg_tasks:
+            t.cancel()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-
-    except KeyboardInterrupt:
-        pass
+    asyncio.run(main())
