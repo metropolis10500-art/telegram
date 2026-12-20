@@ -1,14 +1,8 @@
-# =========================================================
-# 💜 ДАРИМВМЕСТЕ 5.0
-# Telegram | SQLite | aiohttp | Pillow
-# Python 3.11+
-# =========================================================
-
 import asyncio
 import html
+import io
 import json
 import logging
-import math
 import os
 import random
 import re
@@ -24,6 +18,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import aiohttp
+
 from aiohttp import web
 
 from aiogram import Bot, Dispatcher
@@ -36,26 +31,40 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
-    FSInputFile,
-    BotCommand,
+    BufferedInputFile,
+    BotCommand
 )
 
 try:
-    from PIL import Image, ImageDraw
-    PIL_OK = True
-except (ImportError, OSError):
-    PIL_OK = False
+    import qrcode
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    GRAPHICS_AVAILABLE = True
+
+except ImportError:
+    GRAPHICS_AVAILABLE = False
 
 
-# =========================================================
-# 1. НАСТРОЙКИ
-# =========================================================
+# ============================================================
+# ОТКРОВЕННО 1.0
+# ============================================================
+
+VERSION = "1.0"
 
 BASE = Path(__file__).resolve().parent
 
+BACKUPS = BASE / "backups"
+BACKUPS.mkdir(exist_ok=True)
+
+TZ = timezone(timedelta(hours=3))
+
+
+# ============================================================
+# ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ
+# ============================================================
 
 def load_env():
-
     path = BASE / ".env"
 
     if not path.exists():
@@ -83,47 +92,62 @@ def load_env():
             and value[0] == value[-1]
             and value[0] in ("'", '"')
         ):
-
             value = value[1:-1]
 
-        if key:
-            os.environ.setdefault(key, value)
+        os.environ.setdefault(key, value)
 
 
 load_env()
 
 
-def env_int(key, default):
-
+def env_int(name, default):
     try:
-        return int(os.getenv(key, str(default)))
+        return int(os.getenv(name, str(default)))
     except ValueError:
         return default
 
 
-def env_bool(key, default=False):
-
+def env_bool(name, default=False):
     return os.getenv(
-        key, str(default)
-    ).strip().lower() in (
-        "1", "true", "on", "yes"
-    )
+        name, str(default)
+    ).lower().strip() in {
+        "1", "true", "yes", "on"
+    }
 
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
-OWNER = env_int("OWNER_ID", 0)
 
-NAME = os.getenv(
-    "BOT_NAME", "ДаримВместе"
+OWNER_ID = env_int("OWNER_ID", 0)
+
+BOT_NAME = os.getenv(
+    "BOT_NAME", "Откровенно"
 ).strip()
 
 SUPPORT = os.getenv(
     "SUPPORT_USERNAME", ""
 ).strip().lstrip("@")
 
-DB_PATH = BASE / os.getenv(
-    "DB_PATH", "darim_v4.db"
+DB_PATH = Path(
+    os.getenv("DB_PATH", "darim_v4.db")
 )
+
+if not DB_PATH.is_absolute():
+    DB_PATH = BASE / DB_PATH
+
+DB_PATH.parent.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+WEB_ENABLED = env_bool("WEB_ENABLED")
+
+WEB_PORT = env_int(
+    "PORT", env_int("WEB_PORT", 8080)
+)
+
+WEB_URL = os.getenv(
+    "WEB_URL", ""
+).strip().rstrip("/")
 
 YM_ENABLED = env_bool("YOOMONEY_ENABLED")
 
@@ -136,343 +160,68 @@ YM_TOKEN = os.getenv(
 ).strip()
 
 YM_INTERVAL = max(
-    60, env_int("YOOMONEY_INTERVAL", 120)
+    120, env_int("YOOMONEY_INTERVAL", 300)
 )
 
-WEB_ENABLED = env_bool("WEB_ENABLED")
-
-PORT = env_int(
-    "PORT", env_int("WEB_PORT", 8080)
+DAILY_REPORT_HOUR = env_int(
+    "DAILY_REPORT_HOUR", 21
 )
 
-START_CRYSTALS = max(
-    0, env_int("START_CRYSTALS", 50)
-)
-
-INVITED_CRYSTALS = max(
-    0, env_int("INVITED_CRYSTALS", 100)
-)
-
-REF_CRYSTALS = max(
-    0, env_int("REFERRAL_CRYSTALS", 100)
-)
-
-REF_XP = max(
-    0, env_int("REFERRAL_XP", 50)
-)
-
-REPORT_HOUR = min(
-    23, max(0, env_int("DAILY_REPORT_HOUR", 21))
-)
-
-BACKUP_HOUR = min(
-    23, max(0, env_int("BACKUP_HOUR", 4))
+BACKUP_HOUR = env_int(
+    "BACKUP_HOUR", 4
 )
 
 BACKUP_KEEP = max(
     1, env_int("BACKUP_KEEP_DAYS", 3)
 )
 
-STICKERS = env_bool("STICKERS_ENABLED", True)
-ANIMATIONS = env_bool("ANIMATIONS_ENABLED", True)
+MESSAGE_LIMIT_DAY = max(
+    1, env_int("MESSAGE_LIMIT_DAY", 30)
+)
 
-TZ = timezone(timedelta(hours=3))
+MESSAGE_LIMIT_PERSON = max(
+    1, env_int("MESSAGE_LIMIT_PERSON", 3)
+)
 
-ASSETS = BASE / "assets"
-BACKUPS = BASE / "backups"
+MESSAGE_COOLDOWN = max(
+    5, env_int("MESSAGE_COOLDOWN", 30)
+)
 
-ASSETS.mkdir(exist_ok=True, parents=True)
-BACKUPS.mkdir(exist_ok=True, parents=True)
-DB_PATH.parent.mkdir(exist_ok=True, parents=True)
+MAX_MESSAGE_LENGTH = min(
+    1500,
+    max(100, env_int("MAX_MESSAGE_LENGTH", 800))
+)
 
-if not TOKEN or ":" not in TOKEN:
-    raise SystemExit("Заполни BOT_TOKEN")
+MIN_VOTES = max(
+    3, env_int("MIN_PORTRET_VOTES", 3)
+)
 
-if OWNER <= 0:
-    raise SystemExit("Заполни OWNER_ID")
+MONTHLY_TARGET = max(
+    1, env_int("MONTHLY_TARGET", 1000000)
+)
+
+
+# ============================================================
+# ЛОГИРОВАНИЕ
+# ============================================================
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-)
-
-log = logging.getLogger("DarimVmeste")
-
-bot = Bot(
-    token=TOKEN,
-    default=DefaultBotProperties(
-        parse_mode=ParseMode.HTML
-    ),
-)
-
-dp = Dispatcher()
-
-USERNAME = ""
-STARTED = int(time.time())
-
-YM_STATUS = "Ожидание проверки"
-
-YM_BALANCE = None
-
-YM_LAST_CHECK = 0
-
-WALLET_LOCK = asyncio.Lock()
-BACKUP_LOCK = asyncio.Lock()
-
-LAST_CLICK = {}
-
-
-# =========================================================
-# 2. БАЗА ДАННЫХ
-# =========================================================
-
-db = sqlite3.connect(
-    DB_PATH,
-    timeout=15,
-    isolation_level=None,
-)
-
-db.row_factory = sqlite3.Row
-
-db.executescript("""
-
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
-PRAGMA busy_timeout=5000;
-PRAGMA foreign_keys=ON;
-PRAGMA cache_size=-8192;
-
-CREATE TABLE IF NOT EXISTS users(
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    username TEXT,
-    token TEXT UNIQUE NOT NULL,
-    referrer INTEGER,
-    activated INTEGER DEFAULT 0,
-    xp INTEGER DEFAULT 0,
-    premium_until INTEGER DEFAULT 0,
-    stickers INTEGER DEFAULT 1,
-    animations INTEGER DEFAULT 1,
-    notifications INTEGER DEFAULT 1,
-    anonymous_enabled INTEGER DEFAULT 1,
-    blocked INTEGER DEFAULT 0,
-    created INTEGER NOT NULL,
-    seen INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS settings(
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS states(
-    uid INTEGER PRIMARY KEY,
-    state TEXT NOT NULL,
-    data TEXT NOT NULL,
-    updated INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS rewards(
-    uid INTEGER NOT NULL,
-    code TEXT NOT NULL,
-    created INTEGER NOT NULL,
-    PRIMARY KEY(uid,code)
-);
-
-CREATE TABLE IF NOT EXISTS crystal_transactions(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    uid INTEGER NOT NULL,
-    amount INTEGER NOT NULL,
-    reason TEXT NOT NULL,
-    created INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS activity(
-    uid INTEGER NOT NULL,
-    day TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    PRIMARY KEY(uid,day,kind)
-);
-
-CREATE TABLE IF NOT EXISTS companies(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    owner INTEGER NOT NULL,
-    title TEXT NOT NULL,
-    token TEXT UNIQUE NOT NULL,
-    created INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS company_members(
-    company INTEGER NOT NULL,
-    uid INTEGER NOT NULL,
-    created INTEGER NOT NULL,
-    PRIMARY KEY(company,uid)
-);
-
-CREATE TABLE IF NOT EXISTS polls(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    company INTEGER NOT NULL,
-    owner INTEGER NOT NULL,
-    question TEXT NOT NULL,
-    closed INTEGER DEFAULT 0,
-    created INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS votes(
-    poll INTEGER NOT NULL,
-    uid INTEGER NOT NULL,
-    answer INTEGER NOT NULL,
-    PRIMARY KEY(poll,uid)
-);
-
-CREATE TABLE IF NOT EXISTS wishes(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    sender INTEGER NOT NULL,
-    receiver INTEGER NOT NULL,
-    kind INTEGER NOT NULL,
-    day TEXT NOT NULL,
-    created INTEGER NOT NULL,
-    UNIQUE(sender,receiver,day)
-);
-
-CREATE TABLE IF NOT EXISTS quizzes(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    owner INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    answers TEXT NOT NULL,
-    token TEXT UNIQUE NOT NULL,
-    created INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS results(
-    quiz INTEGER NOT NULL,
-    uid INTEGER NOT NULL,
-    score INTEGER NOT NULL,
-    answers TEXT NOT NULL,
-    created INTEGER NOT NULL,
-    PRIMARY KEY(quiz,uid)
-);
-
-CREATE TABLE IF NOT EXISTS inventory(
-    uid INTEGER NOT NULL,
-    item TEXT NOT NULL,
-    quantity INTEGER DEFAULT 0,
-    PRIMARY KEY(uid,item)
-);
-
-CREATE TABLE IF NOT EXISTS virtual_gifts(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    sender INTEGER NOT NULL,
-    receiver INTEGER NOT NULL,
-    item TEXT NOT NULL,
-    created INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS bonus_access(
-    uid INTEGER NOT NULL,
-    tier TEXT NOT NULL,
-    expires INTEGER NOT NULL,
-    PRIMARY KEY(uid,tier)
-);
-
-CREATE TABLE IF NOT EXISTS wallet_operations(
-    wallet TEXT NOT NULL,
-    operation_id TEXT NOT NULL,
-    amount TEXT NOT NULL,
-    operation_date TEXT NOT NULL,
-    notified INTEGER DEFAULT 0,
-    created INTEGER NOT NULL,
-    PRIMARY KEY(wallet,operation_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_users_ref
-ON users(referrer,activated);
-
-CREATE INDEX IF NOT EXISTS idx_users_seen
-ON users(seen);
-
-CREATE INDEX IF NOT EXISTS idx_company_member
-ON company_members(uid);
-
-CREATE INDEX IF NOT EXISTS idx_activity_uid
-ON activity(uid,day);
-
-CREATE INDEX IF NOT EXISTS idx_wish_receiver
-ON wishes(receiver,created);
-
-CREATE INDEX IF NOT EXISTS idx_gifts_receiver
-ON virtual_gifts(receiver,created);
-
-CREATE INDEX IF NOT EXISTS idx_tx_uid
-ON crystal_transactions(uid,created);
-
-""")
-
-
-# Обновление существующей базы версии 4.1.
-
-existing_columns = {
-    item["name"]
-    for item in db.execute(
-        "PRAGMA table_info(users)"
+    format=(
+        "%(asctime)s | %(levelname)s | %(message)s"
     )
-}
+)
 
-new_columns = {
-    "crystals": "INTEGER NOT NULL DEFAULT 0",
-    "streak": "INTEGER NOT NULL DEFAULT 0",
-    "last_daily": "TEXT NOT NULL DEFAULT ''",
-    "created_day": "TEXT NOT NULL DEFAULT ''",
-}
+log = logging.getLogger("otkrovenno")
 
-for column, definition in new_columns.items():
-
-    if column not in existing_columns:
-
-        db.execute(
-            f"ALTER TABLE users ADD COLUMN {column} {definition}"
-        )
+logging.getLogger(
+    "aiohttp.access"
+).setLevel(logging.WARNING)
 
 
-def sql(query, args=()):
-    return db.execute(query, args)
-
-
-def row(query, args=()):
-    return sql(query, args).fetchone()
-
-
-def rows(query, args=()):
-    return sql(query, args).fetchall()
-
-
-def val(query, args=(), default=0):
-
-    result = row(query, args)
-
-    if result is None or result[0] is None:
-        return default
-
-    return result[0]
-
-
-@contextmanager
-def transaction():
-
-    sql("BEGIN IMMEDIATE")
-
-    try:
-
-        yield
-
-        sql("COMMIT")
-
-    except BaseException:
-
-        sql("ROLLBACK")
-
-        raise
-
+# ============================================================
+# ОБЩИЕ ФУНКЦИИ
+# ============================================================
 
 def ts():
     return int(time.time())
@@ -487,544 +236,573 @@ def today():
 
 
 def day_start():
-
     return int(
         now().replace(
             hour=0,
             minute=0,
             second=0,
-            microsecond=0,
+            microsecond=0
         ).timestamp()
     )
 
 
-def fmt_date(timestamp):
+def date_text(value):
+    if not value:
+        return "—"
 
     return datetime.fromtimestamp(
-        timestamp, TZ
+        int(value), TZ
     ).strftime("%d.%m.%Y %H:%M")
 
 
 def esc(value):
-    return html.escape(str(value))
+    return html.escape(str(value), quote=True)
 
 
-def token():
-    return secrets.token_urlsafe(15)
+def number(value):
+    return f"{int(value):,}".replace(",", " ")
 
+
+def make_token():
+    return secrets.token_urlsafe(12)
+
+
+def progress(value, maximum, length=10):
+    count = min(
+        length,
+        max(
+            0,
+            int(value / max(1, maximum) * length)
+        )
+    )
+
+    return "🟪" * count + "⬜" * (length - count)
+
+
+# ============================================================
+# СОЦИАЛЬНЫЙ ПОРТРЕТ
+# ============================================================
+
+QUALITIES = {
+    "kind": "💜 Доброта",
+    "fun": "😂 Юмор",
+    "smart": "🧠 Ум",
+    "beauty": "🌹 Красота",
+    "strong": "💪 Сила",
+    "honest": "💎 Искренность",
+    "reliable": "🤝 Надёжность",
+    "charm": "🔥 Харизма",
+    "creative": "🎨 Творчество",
+    "positive": "☀️ Позитив",
+    "care": "🛡 Заботливость",
+    "energy": "⚡ Энергичность",
+    "brave": "🦁 Смелость",
+    "mystery": "🌙 Загадочность",
+    "loyal": "🫶 Верность",
+    "ambition": "🎯 Целеустремлённость"
+}
+
+CATEGORIES = {
+    "question": "❓ Вопрос",
+    "secret": "🤫 Секрет",
+    "love": "💜 Признание",
+    "opinion": "💬 Мнение",
+    "thanks": "🙏 Благодарность",
+    "memory": "🌟 Воспоминание",
+    "compliment": "🌹 Комплимент"
+}
+
+COMPLIMENTS = [
+    "💜 Ты замечательный человек!",
+    "🌹 У тебя невероятная улыбка!",
+    "☀️ Ты делаешь этот мир ярче!",
+    "🤗 С тобой очень приятно общаться!",
+    "💎 Я ценю твою искренность!",
+    "🔥 У тебя потрясающая харизма!",
+    "🌟 Ты вдохновляешь других!",
+    "🫶 Спасибо, что ты есть!",
+    "🌈 Ты заслуживаешь самого лучшего!",
+    "😊 Ты умеешь поднимать настроение!",
+    "💫 У тебя точно всё получится!",
+    "🤝 На тебя можно положиться!"
+]
+
+ACHIEVEMENTS = [
+    (1, "🌱 Первый друг"),
+    (3, "✨ Знакомый всем"),
+    (5, "🌟 В центре внимания"),
+    (10, "💜 Популярный"),
+    (20, "🔥 Звезда компании"),
+    (35, "💎 Коллекционер знакомств"),
+    (50, "👑 Лидер"),
+    (100, "🚀 Инфлюенсер"),
+    (250, "🌈 Создатель сообщества"),
+    (500, "🏆 Знаменитость"),
+    (1000, "⚡ Легенда"),
+    (5000, "🌍 Амбассадор")
+]
+
+SHARE_TEXTS = {
+    "m": (
+        "💜 Напиши мне то, что давно хотел сказать.\n"
+        "Я не увижу твоё имя.\n\n"
+        "👇 Оставить анонимное послание"
+    ),
+    "p": (
+        "🪞 Каким человеком ты меня считаешь?\n"
+        "Выбери три моих качества!\n\n"
+        "👇 Оставить мнение"
+    ),
+    "c": (
+        "🌹 Хочешь поднять мне настроение?\n"
+        "Оставь анонимный комплимент!\n\n"
+        "👇 Отправить"
+    ),
+    "u": (
+        "💜 Моя персональная страница.\n"
+        "Задай мне вопрос или оставь своё мнение!"
+    )
+}
+
+
+# ============================================================
+# БАЗА ДАННЫХ
+# ============================================================
+
+db = sqlite3.connect(
+    DB_PATH,
+    timeout=15,
+    isolation_level=None
+)
+
+db.row_factory = sqlite3.Row
+
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA synchronous=NORMAL")
+db.execute("PRAGMA foreign_keys=ON")
+db.execute("PRAGMA busy_timeout=5000")
+db.execute("PRAGMA cache_size=-8192")
+
+
+def sql(query, args=()):
+    return db.execute(query, args)
+
+
+def row(query, args=()):
+    return sql(query, args).fetchone()
+
+
+def rows(query, args=()):
+    return sql(query, args).fetchall()
+
+
+def val(query, args=()):
+    result = row(query, args)
+
+    if not result:
+        return 0
+
+    return result[0] if result[0] is not None else 0
+
+
+@contextmanager
+def transaction():
+    db.execute("BEGIN IMMEDIATE")
+
+    try:
+        yield
+
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+
+    else:
+        db.execute("COMMIT")
+
+
+def init_db():
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS ot_users(
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        token TEXT UNIQUE NOT NULL,
+        referrer INTEGER,
+        active INTEGER NOT NULL DEFAULT 0,
+        published INTEGER NOT NULL DEFAULT 0,
+        notifications INTEGER NOT NULL DEFAULT 1,
+        messages_enabled INTEGER NOT NULL DEFAULT 1,
+        votes_enabled INTEGER NOT NULL DEFAULT 1,
+        blocked INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL,
+        seen INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ot_messages(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sender INTEGER NOT NULL,
+        receiver INTEGER NOT NULL,
+        category TEXT NOT NULL,
+        body TEXT NOT NULL,
+        reply TEXT,
+        is_read INTEGER NOT NULL DEFAULT 0,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL,
+        replied INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS ot_votes(
+        owner INTEGER NOT NULL,
+        voter INTEGER NOT NULL,
+        choices TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        PRIMARY KEY(owner,voter)
+    );
+
+    CREATE TABLE IF NOT EXISTS ot_visits(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner INTEGER NOT NULL,
+        visitor INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        day TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        UNIQUE(owner,visitor,kind,day)
+    );
+
+    CREATE TABLE IF NOT EXISTS ot_states(
+        uid INTEGER PRIMARY KEY,
+        state TEXT NOT NULL,
+        data TEXT NOT NULL,
+        updated INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ot_blocks(
+        owner INTEGER NOT NULL,
+        blocked INTEGER NOT NULL,
+        created INTEGER NOT NULL,
+        PRIMARY KEY(owner,blocked)
+    );
+
+    CREATE TABLE IF NOT EXISTS ot_reports(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        reporter INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'new',
+        created INTEGER NOT NULL,
+        UNIQUE(reporter,message_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS ot_rewards(
+        uid INTEGER NOT NULL,
+        code TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        PRIMARY KEY(uid,code)
+    );
+
+    CREATE TABLE IF NOT EXISTS ot_settings(
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ot_actions(
+        uid INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        PRIMARY KEY(uid,kind)
+    );
+
+    CREATE INDEX IF NOT EXISTS ot_msg_receiver
+    ON ot_messages(receiver,deleted,id);
+
+    CREATE INDEX IF NOT EXISTS ot_msg_sender
+    ON ot_messages(sender,created);
+
+    CREATE INDEX IF NOT EXISTS ot_user_ref
+    ON ot_users(referrer,active);
+
+    CREATE INDEX IF NOT EXISTS ot_user_seen
+    ON ot_users(seen);
+
+    CREATE INDEX IF NOT EXISTS ot_visit_owner
+    ON ot_visits(owner,created);
+
+    CREATE INDEX IF NOT EXISTS ot_report_status
+    ON ot_reports(status,created);
+    """)
+
+    log.info("База данных Откровенно подготовлена")
+
+
+init_db()
+
+
+# ============================================================
+# РАБОТА С БАЗОЙ
+# ============================================================
 
 def user(uid):
-
     return row(
-        "SELECT * FROM users WHERE id=?",
-        (uid,),
+        "SELECT * FROM ot_users WHERE id=?",
+        (uid,)
     )
+
+
+def public_user(token):
+    return row("""
+        SELECT * FROM ot_users
+        WHERE token=?
+        AND published=1
+        AND blocked=0
+    """, (token,))
 
 
 def setting(key, default=""):
+    item = row("""
+        SELECT value FROM ot_settings
+        WHERE key=?
+    """, (key,))
 
-    return val(
-        "SELECT value FROM settings WHERE key=?",
-        (key,),
-        default,
-    )
+    return item["value"] if item else default
 
 
 def save(key, value):
-
-    sql(
-        """INSERT INTO settings(key,value)
-           VALUES(?,?)
-           ON CONFLICT(key)
-           DO UPDATE SET value=excluded.value""",
-        (key, str(value)),
-    )
-
-
-def state(uid, name, data=None):
-
-    sql(
-        """INSERT OR REPLACE INTO states
-           (uid,state,data,updated)
-           VALUES(?,?,?,?)""",
-        (
-            uid,
-            name,
-            json.dumps(data or {}, ensure_ascii=False),
-            ts(),
-        ),
-    )
-
-
-def get_state(uid):
-
-    item = row(
-        "SELECT * FROM states WHERE uid=?",
-        (uid,),
-    )
-
-    if not item:
-        return None, {}
-
-    if item["updated"] < ts() - 86400:
-
-        clear(uid)
-
-        return None, {}
-
-    return item["state"], json.loads(item["data"])
-
-
-def clear(uid):
-
-    sql(
-        "DELETE FROM states WHERE uid=?",
-        (uid,),
-    )
-
-
-# =========================================================
-# 3. ЭКОНОМИКА
-# =========================================================
-
-TIERS = {
-    "free": "🌈 Бесплатный",
-    "premium": "💎 Premium",
-    "vip": "👑 VIP",
-    "business": "🚀 Business",
-}
-
-TIER_RANK = {
-    "free": 0,
-    "premium": 1,
-    "vip": 2,
-    "business": 3,
-}
-
-TREE_LEVELS = [
-    (0, "🌱 Росток", 5),
-    (1, "🌿 Молодое растение", 8),
-    (3, "🪴 Деревце", 12),
-    (5, "🌳 Дерево дружбы", 20),
-    (10, "🌸 Цветущее дерево", 30),
-    (25, "🍎 Плодовое дерево", 40),
-    (50, "🌟 Золотое дерево", 50),
-    (100, "💎 Кристальное дерево", 70),
-    (250, "🔥 Огненное дерево", 90),
-    (500, "🌈 Радужное дерево", 120),
-    (1000, "👑 Легендарное дерево", 150),
-]
-
-REF_BONUSES = {
-    5: ("premium", 3),
-    10: ("premium", 5),
-    20: ("premium", 7),
-    35: ("premium", 10),
-    50: ("premium", 14),
-    75: ("vip", 7),
-    100: ("vip", 14),
-    250: ("vip", 30),
-    500: ("business", 30),
-    1000: ("business", 90),
-}
-
-DAILY_REWARDS = [
-    10, 15, 20, 25, 30, 50, 100
-]
-
-SHOP = {
-    "rose": ("🌹 Роза", 30),
-    "bear": ("🧸 Мишка", 50),
-    "chocolate": ("🍫 Шоколад", 75),
-    "flowers": ("💐 Букет", 100),
-    "gift": ("🎁 Золотой подарок", 150),
-    "crown": ("👑 Корона", 300),
-    "rainbow": ("🌈 Радуга", 400),
-    "diamond": ("💎 Бриллиант", 750),
-    "unicorn": ("🦄 Единорог", 1000),
-}
-
-TASKS = {
-    "daily": ("🎁 Получить ежедневный подарок", 10),
-    "game": ("🎮 Сыграть в игру", 10),
-    "quiz": ("🎯 Завершить тест", 20),
-    "wish": ("💌 Отправить пожелание", 15),
-    "company": ("👥 Посетить компанию", 10),
-}
-
-
-def once(uid, code):
-
-    result = sql(
-        """INSERT OR IGNORE INTO rewards
-           (uid,code,created) VALUES(?,?,?)""",
-        (uid, code, ts()),
-    )
-
-    return result.rowcount == 1
-
-
-def crystals(uid, amount, reason):
-
-    result = sql(
-        """UPDATE users
-           SET crystals=crystals+?
-           WHERE id=? AND crystals+?>=0""",
-        (amount, uid, amount),
-    )
-
-    if not result.rowcount:
-        return False
-
-    sql(
-        """INSERT INTO crystal_transactions
-           (uid,amount,reason,created)
-           VALUES(?,?,?,?)""",
-        (uid, amount, reason, ts()),
-    )
-
-    return True
-
-
-def xp(uid, amount):
-
-    sql(
-        "UPDATE users SET xp=xp+? WHERE id=?",
-        (amount, uid),
-    )
-
-
-def tier(uid):
-
-    person = user(uid)
-
-    result = "free"
-
-    if person and person["premium_until"] > ts():
-
-        result = "premium"
-
-    for item in rows(
-        """SELECT tier FROM bonus_access
-           WHERE uid=? AND expires>?""",
-        (uid, ts()),
-    ):
-
-        name = item["tier"]
-
-        if TIER_RANK.get(name, 0) > TIER_RANK[result]:
-
-            result = name
-
-    return result
-
-
-def grant(uid, name, days):
-
-    if name not in ("premium", "vip", "business"):
-        return False
-
-    if not user(uid) or not 1 <= days <= 365:
-        return False
-
-    previous = val(
-        """SELECT expires FROM bonus_access
-           WHERE uid=? AND tier=?""",
-        (uid, name),
-    )
-
-    if name == "premium":
-
-        previous = max(
-            previous, user(uid)["premium_until"]
-        )
-
-    end = max(ts(), previous) + days * 86400
-
-    sql(
-        """INSERT INTO bonus_access(uid,tier,expires)
-           VALUES(?,?,?)
-           ON CONFLICT(uid,tier)
-           DO UPDATE SET expires=excluded.expires""",
-        (uid, name, end),
-    )
-
-    return True
-
-
-def friends(uid):
-
-    return val(
-        """SELECT COUNT(*) FROM users
-           WHERE referrer=? AND activated=1
-           AND blocked=0""",
-        (uid,),
-    )
-
-
-def tree(uid):
-
-    count = friends(uid)
-
-    result = TREE_LEVELS[0]
-
-    for item in TREE_LEVELS:
-
-        if count >= item[0]:
-            result = item
-
-    return result
-
-
-def register(person, referrer=None):
-
-    uid = person.id
+    sql("""
+        INSERT INTO ot_settings(key,value)
+        VALUES(?,?)
+        ON CONFLICT(key)
+        DO UPDATE SET value=excluded.value
+    """, (key, str(value)))
+
+
+def register(tg_user, referrer=None):
+    uid = tg_user.id
 
     existing = user(uid)
 
     if existing:
-
-        if existing["seen"] < ts() - 60:
-
-            sql(
-                """UPDATE users
-                   SET name=?,username=?,seen=?
-                   WHERE id=?""",
-                (
-                    person.full_name[:100],
-                    person.username,
-                    ts(),
-                    uid,
-                ),
-            )
+        sql("""
+            UPDATE ot_users
+            SET seen=?
+            WHERE id=?
+        """, (ts(), uid))
 
         return False
 
-    if (
-        referrer == uid
-        or not referrer
-        or not user(referrer)
-        or user(referrer)["blocked"]
-    ):
-
+    if referrer == uid:
         referrer = None
 
-    with transaction():
+    if referrer:
+        parent = user(referrer)
 
-        sql(
-            """INSERT INTO users
-               (id,name,username,token,referrer,
-                created,seen,created_day)
-               VALUES(?,?,?,?,?,?,?,?)""",
-            (
-                uid,
-                person.full_name[:100],
-                person.username,
-                token(),
-                referrer,
-                ts(),
-                ts(),
-                today(),
-            ),
-        )
+        if not parent or parent["blocked"]:
+            referrer = None
 
-        start_amount = (
-            INVITED_CRYSTALS
-            if referrer else START_CRYSTALS
-        )
-
-        if once(uid, "welcome5"):
-
-            crystals(
-                uid,
-                start_amount,
-                "Регистрация",
-            )
+    sql("""
+        INSERT INTO ot_users(
+            id,name,token,referrer,created,seen
+        ) VALUES(?,?,?,?,?,?)
+    """, (
+        uid,
+        tg_user.first_name[:50],
+        make_token(),
+        referrer,
+        ts(),
+        ts()
+    ))
 
     return True
 
 
-def activity(uid, kind):
-
-    with transaction():
-
-        sql(
-            """INSERT OR IGNORE INTO activity
-               (uid,day,kind) VALUES(?,?,?)""",
-            (uid, today(), kind),
-        )
-
-        if kind in TASKS:
-
-            if once(
-                uid,
-                f"task:{today()}:{kind}",
-            ):
-
-                crystals(
-                    uid,
-                    TASKS[kind][1],
-                    TASKS[kind][0],
-                )
-
-                xp(uid, 5)
-
-        count = val(
-            """SELECT COUNT(*) FROM activity
-               WHERE uid=? AND day=?
-               AND kind IN (
-                   'daily','game','quiz','wish','company'
-               )""",
-            (uid, today()),
-        )
-
-        if count == len(TASKS):
-
-            if once(uid, f"alltasks:{today()}"):
-
-                crystals(
-                    uid, 50,
-                    "Все ежедневные задания",
-                )
+def set_state(uid, name, data=None):
+    sql("""
+        INSERT INTO ot_states(
+            uid,state,data,updated
+        ) VALUES(?,?,?,?)
+        ON CONFLICT(uid)
+        DO UPDATE SET
+            state=excluded.state,
+            data=excluded.data,
+            updated=excluded.updated
+    """, (
+        uid,
+        name,
+        json.dumps(data or {}),
+        ts()
+    ))
 
 
-async def activate(uid):
+def get_state(uid):
+    item = row("""
+        SELECT * FROM ot_states
+        WHERE uid=? AND updated>?
+    """, (uid, ts() - 3600))
 
-    person = user(uid)
+    if not item:
+        return "", {}
 
-    if not person or person["activated"]:
-        return
+    return item["state"], json.loads(item["data"])
 
-    created_day = (
-        person["created_day"]
-        or datetime.fromtimestamp(
-            person["created"], TZ
-        ).date().isoformat()
+
+def clear_state(uid):
+    sql(
+        "DELETE FROM ot_states WHERE uid=?",
+        (uid,)
     )
 
-    if created_day >= today():
+
+def mark_action(uid, kind):
+    sql("""
+        INSERT OR IGNORE INTO ot_actions(
+            uid,kind,created
+        ) VALUES(?,?,?)
+    """, (uid, kind, ts()))
+
+
+def referrals(uid):
+    return val("""
+        SELECT COUNT(*) FROM ot_users
+        WHERE referrer=?
+        AND active=1 AND blocked=0
+    """, (uid,))
+
+
+def blocked_between(a, b):
+    return bool(row("""
+        SELECT 1 FROM ot_blocks
+        WHERE (owner=? AND blocked=?)
+        OR (owner=? AND blocked=?)
+    """, (a, b, b, a)))
+
+
+def unread(uid):
+    return val("""
+        SELECT COUNT(*) FROM ot_messages
+        WHERE receiver=?
+        AND is_read=0 AND deleted=0
+    """, (uid,))
+
+
+def received(uid):
+    return val("""
+        SELECT COUNT(*) FROM ot_messages
+        WHERE receiver=? AND deleted=0
+    """, (uid,))
+
+
+def vote_count(uid):
+    return val("""
+        SELECT COUNT(*) FROM ot_votes
+        WHERE owner=?
+    """, (uid,))
+
+
+def visitors(uid):
+    return val("""
+        SELECT COUNT(DISTINCT visitor)
+        FROM ot_visits WHERE owner=?
+    """, (uid,))
+
+
+def record_visit(owner, visitor, kind):
+    if owner == visitor:
         return
 
-    total = val(
-        """SELECT COUNT(DISTINCT kind)
-           FROM activity WHERE uid=?
-           AND kind IN ('game','quiz','wish','company')""",
-        (uid,),
-    )
-
-    if total < 2:
-        return
-
-    ref = person["referrer"]
-
-    rewards_text = []
-
-    with transaction():
-
-        changed = sql(
-            """UPDATE users SET activated=1
-               WHERE id=? AND activated=0""",
-            (uid,),
-        )
-
-        if not changed.rowcount:
-            return
-
-        if ref and user(ref) and not user(ref)["blocked"]:
-
-            if once(ref, f"activefriend5:{uid}"):
-
-                crystals(
-                    ref,
-                    REF_CRYSTALS,
-                    "Активированный друг",
-                )
-
-                xp(ref, REF_XP)
-
-            count = friends(ref)
-
-            for required, bonus in REF_BONUSES.items():
-
-                if count < required:
-                    continue
-
-                if once(ref, f"reflevel5:{required}"):
-
-                    name, days = bonus
-
-                    grant(ref, name, days)
-
-                    rewards_text.append(
-                        f"{TIERS[name]} — {days} дн."
-                    )
-
-    if ref:
-
-        text = (
-            "🎉 <b>Активирован новый друг!</b>\n\n"
-            f"💎 +{REF_CRYSTALS} кристаллов\n"
-            f"⭐ +{REF_XP} опыта"
-        )
-
-        if rewards_text:
-
-            text += "\n\n" + "\n".join(rewards_text)
-
-        await notify(ref, text, home())
+    sql("""
+        INSERT OR IGNORE INTO ot_visits(
+            owner,visitor,kind,day,created
+        ) VALUES(?,?,?,?,?)
+    """, (
+        owner, visitor, kind, today(), ts()
+    ))
 
 
-# =========================================================
-# 4. КНОПКИ И TELEGRAM
-# =========================================================
+# ============================================================
+# TELEGRAM
+# ============================================================
+
+dp = Dispatcher()
+
+bot = None
+
+USERNAME = ""
+
+HTTP = None
+
+LAST_CLICK = {}
+LAST_CARD = {}
+
+GRAPHICS_LOCK = asyncio.Semaphore(1)
+
 
 def btn(text, data):
-
     return InlineKeyboardButton(
         text=text,
-        callback_data=data,
+        callback_data=data
     )
 
 
-def link_btn(text, url):
-
+def url_btn(text, url):
     return InlineKeyboardButton(
         text=text,
-        url=url,
+        url=url
     )
 
 
-def kb(*items):
-
+def kb(*lines):
     return InlineKeyboardMarkup(
-        inline_keyboard=list(items)
+        inline_keyboard=list(lines)
     )
 
 
-def home():
+def back(target="home"):
+    return [
+        btn("◀️ Назад", target),
+        btn("🏠 Главная", "home")
+    ]
 
-    return kb(
-        [btn("🏠 Главное меню", "home")]
+
+def deep(token, kind="u"):
+    return (
+        f"https://t.me/{USERNAME}"
+        f"?start={kind}_{token}"
     )
 
 
-def deep(payload):
-
-    return f"https://t.me/{USERNAME}?start={payload}"
-
-
-def share(text, url):
-
-    return link_btn(
-        "📤 Поделиться с друзьями",
-        "https://t.me/share/url?" + urlencode(
-            {"text": text, "url": url}
-        ),
+def share_url(url, text):
+    return (
+        "https://t.me/share/url?"
+        + urlencode({
+            "url": url,
+            "text": text
+        })
     )
+
+
+async def screen(target, text, markup=None):
+    if isinstance(target, CallbackQuery):
+        try:
+            await target.message.edit_text(
+                text,
+                reply_markup=markup
+            )
+            return
+
+        except TelegramAPIError as exc:
+            if "message is not modified" in str(exc):
+                return
+
+        await target.message.answer(
+            text,
+            reply_markup=markup
+        )
+
+    else:
+        await target.answer(
+            text,
+            reply_markup=markup
+        )
 
 
 async def notify(uid, text, markup=None, force=False):
-
     person = user(uid)
 
     if person and person["blocked"]:
@@ -1038,4027 +816,3217 @@ async def notify(uid, text, markup=None, force=False):
         return False
 
     try:
-
         await bot.send_message(
             uid,
             text,
-            reply_markup=markup,
+            reply_markup=markup
         )
 
         return True
 
     except TelegramAPIError:
-
         return False
 
 
-async def screen(event, text, markup=None):
+# ============================================================
+# РЕФЕРАЛЬНАЯ СИСТЕМА
+# ============================================================
 
-    if isinstance(event, CallbackQuery):
+async def activate(uid):
+    item = user(uid)
 
-        try:
+    if (
+        not item
+        or item["active"]
+        or item["blocked"]
+        or not item["published"]
+        or item["created"] >= day_start()
+    ):
+        return
 
-            await event.message.edit_text(
-                text,
-                reply_markup=markup,
-            )
+    actions = val("""
+        SELECT COUNT(*) FROM ot_actions
+        WHERE uid=?
+    """, (uid,))
 
+    if actions < 1:
+        return
+
+    parent = item["referrer"]
+
+    with transaction():
+        result = sql("""
+            UPDATE ot_users
+            SET active=1
+            WHERE id=? AND active=0
+        """, (uid,))
+
+        if result.rowcount != 1:
             return
 
-        except TelegramAPIError as error:
+        if not parent:
+            return
 
-            if "message is not modified" in str(error):
-                return
+        count = referrals(parent)
 
-    await bot.send_message(
-        event.from_user.id,
+        unlocked = []
+
+        for threshold, title in ACHIEVEMENTS:
+            if count < threshold:
+                continue
+
+            added = sql("""
+                INSERT OR IGNORE INTO ot_rewards(
+                    uid,code,created
+                ) VALUES(?,?,?)
+            """, (
+                parent,
+                f"ref_{threshold}",
+                ts()
+            ))
+
+            if added.rowcount == 1:
+                unlocked.append(title)
+
+    text = (
+        "🚀 <b>Новый активный друг!</b>\n\n"
+        f"👥 Активных приглашённых: {count}"
+    )
+
+    if unlocked:
+        text += (
+            "\n\n🏆 Новые достижения:\n"
+            + "\n".join(unlocked)
+        )
+
+    await notify(
+        parent,
         text,
-        reply_markup=markup,
+        kb([
+            btn("🏆 Мои достижения", "rewards")
+        ])
     )
 
 
-# =========================================================
-# 5. СТИКЕРЫ И АНИМАЦИИ
-# =========================================================
+# ============================================================
+# ГЛАВНОЕ МЕНЮ
+# ============================================================
 
-def heart(draw, x, y, size, color):
+async def home(target, uid):
+    clear_state(uid)
 
-    s = size
+    item = user(uid)
 
-    draw.ellipse(
-        (x-s, y-s, x, y),
-        fill=color,
+    new_messages = unread(uid)
+    votes = vote_count(uid)
+    views = visitors(uid)
+
+    text = (
+        f"💜 <b>{esc(BOT_NAME)}</b>\n\n"
+        f"Привет, <b>{esc(item['name'])}</b>!\n\n"
+        f"💌 Новых сообщений: {new_messages}\n"
+        f"🪞 Получено мнений: {votes}\n"
+        f"👀 Посетителей: {views}\n\n"
     )
 
-    draw.ellipse(
-        (x, y-s, x+s, y),
-        fill=color,
+    if item["published"]:
+        text += (
+            "✨ Твоя персональная страница готова!"
+        )
+    else:
+        text += (
+            "Создай страницу и узнай, "
+            "что о тебе думают друзья."
+        )
+
+    inbox_title = (
+        f"💌 Входящие · {new_messages}"
+        if new_messages else
+        "💌 Входящие"
     )
 
-    draw.polygon(
+    lines = [
         [
-            (x-s, y-s//2),
-            (x+s, y-s//2),
-            (x, y+s),
+            btn(inbox_title, "inbox:0"),
+            btn("🔗 Моя ссылка", "links")
         ],
-        fill=color,
-    )
-
-
-def darik(mood):
-
-    image = Image.new(
-        "RGBA",
-        (512, 512),
-        (0, 0, 0, 0),
-    )
-
-    d = ImageDraw.Draw(image)
-
-    dark = "#36125E"
-    purple = "#9858F5"
-    gold = "#FFD64B"
-
-    d.ellipse(
-        (100, 430, 412, 475),
-        fill=(65, 20, 100, 50),
-    )
-
-    for x in (170, 320):
-
-        d.rounded_rectangle(
-            (x-28, 395, x+32, 455),
-            radius=22,
-            fill=purple,
-            outline=dark,
-            width=7,
-        )
-
-    for points in (
-        [(130, 315), (75, 275), (50, 220)],
-        [(382, 315), (440, 275), (462, 220)],
-    ):
-
-        d.line(points, fill=dark, width=21)
-
-    for x in (50, 462):
-
-        d.ellipse(
-            (x-28, 192, x+28, 248),
-            fill="white",
-            outline=dark,
-            width=7,
-        )
-
-    d.rounded_rectangle(
-        (100, 165, 412, 430),
-        radius=43,
-        fill=purple,
-        outline=dark,
-        width=9,
-    )
-
-    d.rectangle(
-        (232, 180, 280, 424),
-        fill=gold,
-    )
-
-    d.rounded_rectangle(
-        (75, 135, 437, 226),
-        radius=30,
-        fill="#BA8CFF",
-        outline=dark,
-        width=9,
-    )
-
-    d.rectangle(
-        (232, 141, 280, 220),
-        fill=gold,
-    )
-
-    for box in (
-        (125, 58, 265, 155),
-        (247, 58, 387, 155),
-    ):
-
-        d.ellipse(
-            box,
-            fill=gold,
-            outline=dark,
-            width=8,
-        )
-
-    d.ellipse(
-        (215, 87, 297, 165),
-        fill="#FFAD31",
-        outline=dark,
-        width=7,
-    )
-
-    for x in (190, 322):
-
-        if mood == "love":
-
-            heart(d, x, 282, 30, "#FF296C")
-
-        else:
-
-            d.ellipse(
-                (x-23, 250, x+23, 309),
-                fill=dark,
-            )
-
-            d.ellipse(
-                (x-12, 257, x+3, 272),
-                fill="white",
-            )
-
-    for x in (155, 357):
-
-        d.ellipse(
-            (x-24, 315, x+24, 340),
-            fill="#FF7BAA",
-        )
-
-    d.arc(
-        (215, 310, 297, 370),
-        5, 175,
-        fill=dark,
-        width=9,
-    )
-
-    if mood in ("winner", "premium"):
-
-        d.polygon(
-            [
-                (145, 100),
-                (132, 20),
-                (210, 60),
-                (256, 8),
-                (302, 60),
-                (380, 20),
-                (367, 100),
-            ],
-            fill="#FFE563",
-            outline=dark,
-            width=5,
-        )
-
-        d.ellipse(
-            (238, 45, 274, 81),
-            fill="#FF5791",
-        )
-
-    if mood == "letter":
-
-        d.rounded_rectangle(
-            (300, 340, 470, 450),
-            radius=12,
-            fill="white",
-            outline=dark,
-            width=6,
-        )
-
-        d.line(
-            [(304, 348), (385, 403), (466, 348)],
-            fill=purple,
-            width=6,
-        )
-
-        heart(d, 385, 400, 20, "#FF3977")
-
-    if mood == "tree":
-
-        d.rectangle(
-            (415, 355, 440, 470),
-            fill="#925635",
-        )
-
-        d.ellipse(
-            (360, 245, 495, 395),
-            fill="#46CD85",
-            outline=dark,
-            width=6,
-        )
-
-        d.ellipse(
-            (380, 265, 425, 310),
-            fill="#82E9AB",
-        )
-
-    if mood == "love":
-
-        heart(d, 65, 105, 28, "#FF5D92")
-        heart(d, 445, 105, 28, "#FF5D92")
-
-    return image
-
-
-def generate_assets():
-
-    if not PIL_OK:
-        return
-
-    for mood in (
-        "welcome",
-        "love",
-        "winner",
-        "premium",
-        "letter",
-        "tree",
-    ):
-
-        path = ASSETS / f"v5_{mood}.webp"
-
-        if path.exists() and path.stat().st_size:
-            continue
-
-        try:
-
-            darik(mood).save(
-                path,
-                "WEBP",
-                quality=90,
-            )
-
-        except Exception as error:
-
-            log.warning(
-                "Стикер: %s",
-                type(error).__name__,
-            )
-
-    if not ANIMATIONS:
-        return
-
-    for kind in ("confetti", "hearts"):
-
-        path = ASSETS / f"v5_{kind}.gif"
-
-        if path.exists() and path.stat().st_size:
-            continue
-
-        frames = []
-
-        character = darik(
-            "love" if kind == "hearts" else "winner"
-        ).resize(
-            (220, 220),
-            Image.Resampling.LANCZOS,
-        )
-
-        rng = random.Random(22)
-
-        particles = [
-            (
-                rng.randrange(10, 310),
-                rng.randrange(320),
-                rng.choice(
-                    [
-                        "#FF649D",
-                        "#FFD54B",
-                        "#70D9FF",
-                        "#AE77FF",
-                        "#73E7AD",
-                    ]
-                ),
-            )
-            for _ in range(22)
+        [
+            btn("🪞 Мой портрет", "portrait"),
+            btn("📊 Статистика", "stats")
+        ],
+        [
+            btn("🌹 Комплименты", "complink"),
+            btn("🏆 Награды", "rewards")
+        ],
+        [
+            btn("👤 Профиль", "profile"),
+            btn("⚙️ Настройки", "settings")
         ]
+    ]
 
-        for i in range(16):
+    if item["published"]:
+        lines.append([
+            btn("🚀 Поделиться страницей", "links")
+        ])
+    else:
+        lines.append([
+            btn("💜 Создать мою страницу", "publish")
+        ])
 
-            image = Image.new(
-                "RGBA",
-                (320, 320),
-                "#F5EEFF",
-            )
+    if uid == OWNER_ID:
+        lines.append([
+            btn("👑 Бизнес-центр", "admin")
+        ])
 
-            shift = int(
-                math.sin(i * math.pi / 8) * 10
-            )
+    await screen(
+        target,
+        text,
+        kb(*lines)
+    )
 
-            image.alpha_composite(
-                character,
-                (50, 50 + shift),
-            )
 
-            d = ImageDraw.Draw(image)
+# ============================================================
+# ПУБЛИКАЦИЯ ПРОФИЛЯ
+# ============================================================
 
-            for x, y, color in particles:
+async def publish_menu(target, uid):
+    item = user(uid)
 
-                pos = (y + i * 20) % 320
+    await screen(
+        target,
+        "💜 <b>Твоя персональная страница</b>\n\n"
+        f"Имя страницы: <b>{esc(item['name'])}</b>\n\n"
+        "После публикации любой человек, "
+        "получивший ссылку, сможет увидеть "
+        "это имя и оставить тебе сообщение.\n\n"
+        "Имя отправителя получателю не показывается. "
+        "Сервис хранит идентификатор отправителя "
+        "для защиты от злоупотреблений.\n\n"
+        "Ты можешь изменить имя, отключить "
+        "сообщения или закрыть страницу.",
+        kb(
+            [
+                btn("✅ Опубликовать", "publish_yes")
+            ],
+            [
+                btn("✏️ Изменить имя", "rename")
+            ],
+            [btn("🏠 Главная", "home")]
+        )
+    )
 
-                if kind == "hearts":
 
-                    heart(d, x, 320-pos, 9, color)
+async def publish_yes(target, uid):
+    sql("""
+        UPDATE ot_users SET published=1
+        WHERE id=?
+    """, (uid,))
 
-                else:
+    await links_menu(target, uid)
 
-                    d.rounded_rectangle(
-                        (x, pos, x+7, pos+13),
-                        radius=3,
-                        fill=color,
-                    )
 
-            frames.append(
-                image.convert(
-                    "P",
-                    palette=Image.Palette.ADAPTIVE,
-                    colors=96,
-                )
-            )
+# ============================================================
+# ПЕРСОНАЛЬНЫЕ ССЫЛКИ
+# ============================================================
 
-        frames[0].save(
-            path,
-            save_all=True,
-            append_images=frames[1:],
-            duration=90,
-            loop=0,
-            optimize=True,
+async def links_menu(target, uid):
+    item = user(uid)
+
+    if not item["published"]:
+        await publish_menu(target, uid)
+        return
+
+    token = item["token"]
+
+    main_link = deep(token)
+
+    text = (
+        "🔗 <b>Мои персональные ссылки</b>\n\n"
+        "Скопируй ссылку и размести её "
+        "в социальных сетях.\n\n"
+        f"<code>{esc(main_link)}</code>\n\n"
+        "Или выбери готовый формат публикации."
+    )
+
+    if WEB_ENABLED:
+        text += (
+            "\n\n🌐 Веб-страница:\n"
+            f"<code>{esc(WEB_URL)}/u/{esc(token)}</code>"
         )
 
+    await screen(
+        target,
+        text,
+        kb(
+            [
+                btn("💌 Признания", "share:m"),
+                btn("🪞 Мнения", "share:p")
+            ],
+            [
+                btn("🌹 Комплименты", "share:c"),
+                btn("💜 Моя страница", "share:u")
+            ],
+            [
+                btn("🖼 Создать историю", "card")
+            ],
+            [
+                btn("📊 Статистика", "stats"),
+                btn("🏠 Главная", "home")
+            ]
+        )
+    )
 
-async def media(uid, name, animation=False):
 
-    person = user(uid)
+async def share_menu(target, uid, kind):
+    item = user(uid)
+
+    if not item["published"]:
+        await publish_menu(target, uid)
+        return
+
+    if kind not in SHARE_TEXTS:
+        return
+
+    url = deep(item["token"], kind)
+
+    text = SHARE_TEXTS[kind]
+
+    await screen(
+        target,
+        "🚀 <b>Готовый текст для публикации</b>\n\n"
+        f"{esc(text)}\n\n"
+        f"<code>{esc(url)}</code>",
+        kb(
+            [
+                url_btn(
+                    "📤 Поделиться в Telegram",
+                    share_url(url, text)
+                )
+            ],
+            [
+                btn("🖼 Карточка для истории", "card")
+            ],
+            back("links")
+        )
+    )
+
+
+# ============================================================
+# ПУБЛИЧНАЯ СТРАНИЦА ПОЛЬЗОВАТЕЛЯ
+# ============================================================
+
+async def public_profile(target, uid, owner):
+    person = user(owner)
+
+    if (
+        not person
+        or not person["published"]
+        or person["blocked"]
+        or blocked_between(uid, owner)
+    ):
+        await screen(
+            target,
+            "Эта страница сейчас недоступна.",
+            kb([btn("🏠 Главная", "home")])
+        )
+        return
+
+    if uid == owner:
+        await links_menu(target, uid)
+        return
+
+    lines = []
+
+    if person["messages_enabled"]:
+        lines.append([
+            btn(
+                "💌 Написать анонимно",
+                f"write:{person['token']}"
+            )
+        ])
+
+        lines.append([
+            btn(
+                "🌹 Сделать комплимент",
+                f"comp:{person['token']}"
+            )
+        ])
+
+    if person["votes_enabled"]:
+        lines.append([
+            btn(
+                "🪞 Оставить своё мнение",
+                f"vote:{person['token']}"
+            )
+        ])
+
+    lines.append([
+        btn("💜 Создать свою страницу", "publish")
+    ])
+
+    await screen(
+        target,
+        "💜 <b>Откровенно</b>\n\n"
+        f"Страница пользователя "
+        f"<b>{esc(person['name'])}</b>\n\n"
+        "Напиши то, что давно хотел сказать.\n\n"
+        "Получатель не увидит твоё имя. "
+        "Отправитель известен сервису "
+        "для предотвращения злоупотреблений.",
+        kb(*lines)
+    )
+
+
+# ============================================================
+# ПРОВЕРКА СООБЩЕНИЙ
+# ============================================================
+
+def can_send(sender, receiver):
+    person = user(receiver)
+
+    if sender == receiver:
+        return "Нельзя отправить сообщение себе."
+
+    if (
+        not person
+        or person["blocked"]
+        or not person["published"]
+        or not person["messages_enabled"]
+    ):
+        return "Получатель отключил сообщения."
+
+    if blocked_between(sender, receiver):
+        return "Отправка сообщений недоступна."
+
+    sent_today = val("""
+        SELECT COUNT(*) FROM ot_messages
+        WHERE sender=? AND created>=?
+    """, (sender, day_start()))
+
+    if sent_today >= MESSAGE_LIMIT_DAY:
+        return "На сегодня лимит сообщений исчерпан."
+
+    to_person = val("""
+        SELECT COUNT(*) FROM ot_messages
+        WHERE sender=? AND receiver=?
+        AND created>=?
+    """, (sender, receiver, day_start()))
+
+    if to_person >= MESSAGE_LIMIT_PERSON:
+        return (
+            "Сегодня ты уже отправил этому "
+            "пользователю максимальное число сообщений."
+        )
+
+    last = val("""
+        SELECT MAX(created) FROM ot_messages
+        WHERE sender=?
+    """, (sender,))
+
+    remaining = MESSAGE_COOLDOWN - (ts() - last)
+
+    if remaining > 0:
+        return f"Подожди ещё {remaining} сек."
+
+    return ""
+
+
+def validate_text(text):
+    text = text.strip()
+
+    if len(text) < 3:
+        return "Сообщение слишком короткое."
+
+    if len(text) > MAX_MESSAGE_LENGTH:
+        return (
+            f"Максимальная длина — "
+            f"{MAX_MESSAGE_LENGTH} символов."
+        )
+
+    if re.search(
+        r"https?://|www\.|t\.me/|@\w{4,}",
+        text,
+        re.IGNORECASE
+    ):
+        return "Ссылки и упоминания запрещены."
+
+    if re.search(r"(.)\1{14,}", text):
+        return "Слишком много повторяющихся символов."
+
+    return ""
+
+
+# ============================================================
+# АНОНИМНАЯ ПОЧТА
+# ============================================================
+
+async def write_menu(target, uid, token):
+    person = public_user(token)
+
+    if not person:
+        await home(target, uid)
+        return
+
+    error = can_send(uid, person["id"])
+
+    if error:
+        await screen(
+            target,
+            esc(error),
+            kb([btn("🏠 Главная", "home")])
+        )
+        return
+
+    lines = [
+        [
+            btn(
+                "❓ Вопрос",
+                f"category:{token}:question"
+            ),
+            btn(
+                "💜 Признание",
+                f"category:{token}:love"
+            )
+        ],
+        [
+            btn(
+                "🤫 Секрет",
+                f"category:{token}:secret"
+            ),
+            btn(
+                "💬 Мнение",
+                f"category:{token}:opinion"
+            )
+        ],
+        [
+            btn(
+                "🙏 Спасибо",
+                f"category:{token}:thanks"
+            ),
+            btn(
+                "🌟 Воспоминание",
+                f"category:{token}:memory"
+            )
+        ],
+        [btn("🏠 Главная", "home")]
+    ]
+
+    await screen(
+        target,
+        "💌 <b>Анонимное сообщение</b>\n\n"
+        f"Получатель: {esc(person['name'])}\n\n"
+        "Выбери категорию сообщения.",
+        kb(*lines)
+    )
+
+
+async def choose_category(target, uid, token, category):
+    person = public_user(token)
+
+    if not person or category not in CATEGORIES:
+        return
+
+    error = can_send(uid, person["id"])
+
+    if error:
+        await screen(
+            target,
+            esc(error),
+            kb([btn("🏠 Главная", "home")])
+        )
+        return
+
+    set_state(
+        uid,
+        "writing",
+        {
+            "receiver": person["id"],
+            "category": category
+        }
+    )
+
+    await screen(
+        target,
+        f"<b>{CATEGORIES[category]}</b>\n\n"
+        f"Получатель: {esc(person['name'])}\n\n"
+        "Отправь своё сообщение следующим сообщением.\n\n"
+        f"Максимум {MAX_MESSAGE_LENGTH} символов.\n"
+        "Не отправляй угрозы, оскорбления "
+        "и чужие персональные данные.",
+        kb([btn("❌ Отменить", "home")])
+    )
+
+
+async def deliver(target, sender, receiver, category, body):
+    error = can_send(sender, receiver)
+
+    if error:
+        clear_state(sender)
+
+        await screen(
+            target,
+            esc(error),
+            kb([btn("🏠 Главная", "home")])
+        )
+        return
+
+    error = validate_text(body)
+
+    if error:
+        await screen(
+            target,
+            esc(error),
+            kb([btn("❌ Отменить", "home")])
+        )
+        return
+
+    if category not in CATEGORIES:
+        return
+
+    with transaction():
+        result = sql("""
+            INSERT INTO ot_messages(
+                sender,receiver,category,
+                body,created
+            ) VALUES(?,?,?,?,?)
+        """, (
+            sender,
+            receiver,
+            category,
+            body,
+            ts()
+        ))
+
+        message_id = result.lastrowid
+
+        clear_state(sender)
+
+        mark_action(sender, "message")
+
+    await notify(
+        receiver,
+        "💌 <b>Новое анонимное сообщение!</b>\n\n"
+        f"{CATEGORIES[category]}\n\n"
+        "Кто-то оставил тебе послание.",
+        kb([
+            btn(
+                "💜 Прочитать",
+                f"read:{message_id}"
+            )
+        ])
+    )
+
+    await screen(
+        target,
+        "✅ <b>Сообщение сохранено во входящих!</b>\n\n"
+        "А что твои друзья думают о тебе?\n\n"
+        "Создай свою страницу и получай "
+        "анонимные сообщения бесплатно.",
+        kb(
+            [
+                btn("💜 Моя страница", "links")
+            ],
+            [
+                btn("🏠 Главное меню", "home")
+            ]
+        )
+    )
+
+
+# ============================================================
+# КОМПЛИМЕНТЫ
+# ============================================================
+
+async def compliments_menu(target, uid, token):
+    person = public_user(token)
 
     if not person:
         return
 
-    if animation:
+    error = can_send(uid, person["id"])
 
-        if not ANIMATIONS or not person["animations"]:
-            return
-
-        extension = "gif"
-
-    else:
-
-        if not STICKERS or not person["stickers"]:
-            return
-
-        extension = "webp"
-
-    path = ASSETS / f"v5_{name}.{extension}"
-
-    if not path.exists():
+    if error:
+        await screen(
+            target,
+            esc(error),
+            kb([btn("🏠 Главная", "home")])
+        )
         return
 
-    key = f"v5_media:{USERNAME}:{name}:{extension}"
+    lines = []
 
-    cached = setting(key)
+    for i, compliment in enumerate(COMPLIMENTS):
+        lines.append([
+            btn(
+                compliment,
+                f"sendcomp:{token}:{i}"
+            )
+        ])
 
-    for _ in range(2):
+    lines.append([btn("🏠 Главная", "home")])
 
-        try:
-
-            source = cached or FSInputFile(path)
-
-            if animation:
-
-                result = await bot.send_animation(
-                    uid, animation=source
-                )
-
-                if result.animation:
-
-                    save(key, result.animation.file_id)
-
-            else:
-
-                result = await bot.send_sticker(
-                    uid, sticker=source
-                )
-
-                if result.sticker:
-
-                    save(key, result.sticker.file_id)
-
-            return
-
-        except TelegramAPIError:
-
-            if not cached:
-                return
-
-            cached = ""
-            save(key, "")
-
-
-# =========================================================
-# 6. ГЛАВНОЕ МЕНЮ
-# =========================================================
-
-def main_keyboard(uid):
-
-    buttons = [
-
-        [btn("🎮 Играть с друзьями", "games")],
-
-        [btn("👥 Мои компании", "companies")],
-
-        [btn("🎯 Кто меня знает лучше?", "quiz:friend")],
-
-        [btn("💞 Проверить совместимость", "quiz:love")],
-
-        [btn("💌 Тайные послания", "anonymous")],
-
-        [
-            btn("🎁 Подарки", "gifts"),
-            btn("💎 Магазин", "shop"),
-        ],
-
-        [
-            btn("🔥 Задания", "tasks"),
-            btn("🏆 Рейтинг", "rating"),
-        ],
-
-        [btn("🎊 Ежедневный подарок", "daily")],
-
-        [btn("🌳 Дерево дружбы", "tree")],
-
-        [btn("🚀 Пригласить друзей", "invite")],
-
-        [btn("👑 Клуб амбассадоров", "club")],
-
-        [
-            btn("👤 Профиль", "profile"),
-            btn("⚙️ Настройки", "settings"),
-        ],
-
-        [btn("💬 Помощь", "help")],
-    ]
-
-    if uid == OWNER:
-
-        buttons.append(
-            [btn("👑 Панель владельца", "admin")]
-        )
-
-    return kb(*buttons)
-
-
-async def main_menu(event):
-
-    uid = event.from_user.id
-
-    clear(uid)
-
-    person = user(uid)
-
-    count = friends(uid)
-
-    current_tree = tree(uid)
-
-    next_goal = next(
-        (n for n, _, _ in TREE_LEVELS if n > count),
-        None,
+    await screen(
+        target,
+        "🌹 <b>Анонимный комплимент</b>\n\n"
+        f"Получатель: {esc(person['name'])}\n\n"
+        "Выбери приятные слова.",
+        kb(*lines)
     )
 
-    if next_goal:
 
-        filled = min(
-            10,
-            int(count / next_goal * 10),
-        )
+# ============================================================
+# ВХОДЯЩИЕ СООБЩЕНИЯ
+# ============================================================
 
-        progress = (
-            "🟪" * filled
-            + "⬜" * (10 - filled)
-        )
+async def inbox(target, uid, page=0):
+    clear_state(uid)
 
-        goal = (
-            f"До следующего уровня: "
-            f"<b>{next_goal-count}</b> друзей\n"
-            f"{progress}"
-        )
+    page = max(0, page)
 
-    else:
+    limit = 7
+    offset = page * limit
 
-        goal = "👑 Максимальный уровень дерева!"
+    data = rows("""
+        SELECT * FROM ot_messages
+        WHERE receiver=? AND deleted=0
+        ORDER BY id DESC
+        LIMIT ? OFFSET ?
+    """, (uid, limit, offset))
+
+    total = received(uid)
 
     text = (
-        f"💜 <b>{esc(NAME)}</b>\n\n"
-        f"Привет, <b>{esc(person['name'])}</b>! 👋\n\n"
-        "🌈 Играйте, общайтесь и побеждайте вместе!\n\n"
-        "━━━━━━━━━━━━━━━━\n\n"
-        f"👑 Статус: {TIERS[tier(uid)]}\n"
-        f"⭐ Опыт: <b>{person['xp']}</b>\n"
-        f"💎 Кристаллы: <b>{person['crystals']}</b>\n"
-        f"🔥 Серия посещений: <b>{person['streak']}</b>\n"
-        f"👥 Активных друзей: <b>{count}</b>\n"
-        f"{current_tree[1]}\n\n"
-        "━━━━━━━━━━━━━━━━\n\n"
-        f"{goal}\n\n"
-        "👇 <b>Чем займёмся сегодня?</b>"
+        "💌 <b>Входящие сообщения</b>\n\n"
+        f"📨 Всего: {total}\n"
+        f"🔔 Непрочитанных: {unread(uid)}\n\n"
     )
 
-    await screen(
-        event,
-        text,
-        main_keyboard(uid),
-    )
+    lines = []
 
-
-# =========================================================
-# 7. КОМПАНИИ ДРУЗЕЙ
-# =========================================================
-
-def company_member(cid, uid):
-
-    return bool(
-        row(
-            """SELECT 1 FROM company_members
-               WHERE company=? AND uid=?""",
-            (cid, uid),
-        )
-    )
-
-
-def company_limit(uid):
-
-    return {
-        "free": 1,
-        "premium": 3,
-        "vip": 10,
-        "business": 50,
-    }[tier(uid)]
-
-
-def member_limit(uid):
-
-    return {
-        "free": 10,
-        "premium": 30,
-        "vip": 100,
-        "business": 300,
-    }[tier(uid)]
-
-
-async def companies_menu(event):
-
-    uid = event.from_user.id
-
-    items = rows(
-        """SELECT c.* FROM companies c
-           JOIN company_members m
-           ON c.id=m.company
-           WHERE m.uid=?
-           ORDER BY c.id DESC LIMIT 30""",
-        (uid,),
-    )
-
-    buttons = []
-
-    for item in items:
-
-        icon = (
-            "👑" if item["owner"] == uid else "👥"
+    if not data:
+        text += (
+            "Здесь пока пусто.\n"
+            "Поделись своей ссылкой, "
+            "чтобы получить первые сообщения."
         )
 
-        buttons.append(
-            [
-                btn(
-                    f"{icon} {item['title'][:35]}",
-                    f"company:{item['id']}",
-                )
-            ]
+    for item in data:
+        icon = "📩" if not item["is_read"] else "📨"
+
+        category = CATEGORIES.get(
+            item["category"],
+            "Сообщение"
         )
 
-    buttons.append(
-        [btn("➕ Создать компанию", "newcompany")]
-    )
+        date = datetime.fromtimestamp(
+            item["created"], TZ
+        ).strftime("%d.%m %H:%M")
 
-    buttons.append(
-        [btn("🏠 Главное меню", "home")]
-    )
-
-    await screen(
-        event,
-        "👥 <b>Мои компании</b>\n\n"
-        "Создай собственную компанию друзей, "
-        "приглашай знакомых и проводи голосования!",
-        kb(*buttons),
-    )
-
-
-async def company_card(event, cid):
-
-    uid = event.from_user.id
-
-    item = row(
-        "SELECT * FROM companies WHERE id=?",
-        (cid,),
-    )
-
-    if not item or not company_member(cid, uid):
-
-        await screen(
-            event,
-            "Компания недоступна.",
-            home(),
-        )
-
-        return
-
-    count = val(
-        """SELECT COUNT(*) FROM company_members
-           WHERE company=?""",
-        (cid,),
-    )
-
-    activity(uid, "company")
-
-    code = item["token"]
-
-    invite = deep(
-        f"c_{code}_{user(uid)['token']}"
-    )
-
-    buttons = [
-
-        [
-            share(
-                "🎉 Вступай в нашу компанию "
-                + item["title"],
-                invite,
-            )
-        ],
-
-        [btn("👥 Участники", f"members:{cid}")],
-
-        [btn("📊 Голосования", f"polls:{cid}")],
-    ]
-
-    if item["owner"] == uid:
-
-        buttons.append(
-            [btn("➕ Создать голосование", f"newpoll:{cid}")]
-        )
-
-        buttons.append(
-            [btn("🔄 Сменить ссылку", f"rotate:{cid}")]
-        )
-
-    else:
-
-        buttons.append(
-            [btn("🚪 Покинуть компанию", f"leave:{cid}")]
-        )
-
-    buttons.append(
-        [btn("⬅️ Мои компании", "companies")]
-    )
-
-    await screen(
-        event,
-        f"👥 <b>{esc(item['title'])}</b>\n\n"
-        f"Участников: {count} из "
-        f"{member_limit(item['owner'])}\n\n"
-        f"🔗 Твоя ссылка:\n<code>{esc(invite)}</code>\n\n"
-        "Приглашай друзей и проводите "
-        "голосования вместе!",
-        kb(*buttons),
-    )
-
-
-async def poll_card(event, pid):
-
-    uid = event.from_user.id
-
-    item = row(
-        "SELECT * FROM polls WHERE id=?",
-        (pid,),
-    )
-
-    if not item or not company_member(
-        item["company"], uid
-    ):
-
-        await screen(
-            event,
-            "Голосование недоступно.",
-            home(),
-        )
-
-        return
-
-    yes = val(
-        "SELECT COUNT(*) FROM votes WHERE poll=? AND answer=1",
-        (pid,),
-    )
-
-    no = val(
-        "SELECT COUNT(*) FROM votes WHERE poll=? AND answer=0",
-        (pid,),
-    )
-
-    buttons = []
-
-    if not item["closed"]:
-
-        buttons.append(
-            [
-                btn("👍 Да", f"vote:{pid}:1"),
-                btn("👎 Нет", f"vote:{pid}:0"),
-            ]
-        )
-
-        if item["owner"] == uid:
-
-            buttons.append(
-                [btn("🏁 Завершить", f"endpoll:{pid}")]
-            )
-
-    buttons.append(
-        [btn("🔄 Обновить", f"poll:{pid}")]
-    )
-
-    buttons.append(
-        [
+        lines.append([
             btn(
-                "⬅️ Компания",
-                f"company:{item['company']}",
+                f"{icon} {category} · {date}",
+                f"read:{item['id']}"
             )
-        ]
-    )
+        ])
 
-    await screen(
-        event,
-        "📊 <b>Голосование</b>\n\n"
-        f"{esc(item['question'])}\n\n"
-        f"👍 Да: {yes}\n"
-        f"👎 Нет: {no}\n\n"
-        f"Всего голосов: {yes+no}",
-        kb(*buttons),
-    )
+    navigation = []
 
-
-# =========================================================
-# 8. ТЕСТЫ И ИГРЫ
-# =========================================================
-
-QUESTIONS = [
-
-    ("🎁 Любимый подарок?",
-     ["💰 Деньги", "📱 Техника", "🌹 Цветы", "✈️ Поездка"]),
-
-    ("🌍 Где лучше отдыхать?",
-     ["🏖 Море", "🏔 Горы", "🏠 Дома", "🌆 Город"]),
-
-    ("🍕 Любимая еда?",
-     ["🍕 Пицца", "🍣 Суши", "🍔 Бургер", "🍰 Десерт"]),
-
-    ("🐾 Любимое животное?",
-     ["🐱 Кошка", "🐶 Собака", "🐰 Кролик", "🦜 Попугай"]),
-
-    ("🎬 Любимое кино?",
-     ["😂 Комедия", "😱 Ужасы", "💞 Мелодрама", "🚀 Фантастика"]),
-
-    ("🌦 Время года?",
-     ["🌸 Весна", "☀️ Лето", "🍁 Осень", "❄️ Зима"]),
-
-    ("🎨 Любимый цвет?",
-     ["💜 Фиолетовый", "❤️ Красный", "💙 Синий", "💚 Зелёный"]),
-
-    ("🥤 Любимый напиток?",
-     ["☕ Кофе", "🍵 Чай", "🧃 Сок", "💧 Вода"]),
-
-    ("🎉 Идеальный выходной?",
-     ["🎮 Игры", "🚶 Прогулка", "🎬 Кино", "😴 Сон"]),
-
-    ("💝 Главное в подарке?",
-     ["💜 Внимание", "✨ Сюрприз", "💎 Ценность", "🛠 Польза"]),
-]
-
-MESSAGES = [
-
-    "💜 Ты замечательный человек!",
-
-    "🌹 Ты заслуживаешь самого лучшего!",
-
-    "🥰 Мне приятно с тобой общаться!",
-
-    "✨ Пусть все твои мечты исполнятся!",
-
-    "🤗 Отправляю тебе крепкие объятия!",
-
-    "🌈 Желаю ярких впечатлений!",
-
-    "🍀 Пусть удача будет рядом!",
-
-    "💖 Спасибо, что ты есть!",
-
-    "🎁 Желаю приятных сюрпризов!",
-
-    "🌟 Ты делаешь этот мир лучше!",
-
-    "🫶 Пусть рядом будут настоящие друзья!",
-
-    "😊 Улыбайся чаще!",
-]
-
-GAMES = {
-
-    "truth": [
-
-        "О чём ты мечтаешь больше всего?",
-
-        "Какой подарок запомнился тебе на всю жизнь?",
-
-        "Какую суперспособность ты хотел бы получить?",
-
-        "Что всегда заставляет тебя улыбаться?",
-
-        "Какой день ты хотел бы повторить?",
-
-        "Что для тебя означает дружба?",
-
-        "Чему ты хотел бы научиться?",
-
-        "Куда бы ты отправился прямо сейчас?",
-
-        "Какое твоё самое смешное воспоминание?",
-
-        "Какой фильм ты готов пересматривать бесконечно?",
-    ],
-
-    "action": [
-
-        "Изобрази любимое животное.",
-
-        "Скажи комплимент другу.",
-
-        "Придумай смешное название команды.",
-
-        "Покажи робота.",
-
-        "Придумай поздравление в стихах.",
-
-        "Нарисуй подарок за 20 секунд.",
-
-        "Расскажи смешную историю.",
-
-        "Назови пять городов за десять секунд.",
-
-        "Покажи удивлённого пингвина.",
-
-        "Изобрази без слов любимый фильм.",
-    ],
-
-    "who": [
-
-        "Кто из вас самый весёлый?",
-
-        "Кто чаще всего опаздывает?",
-
-        "Кто лучше всех готовит?",
-
-        "Кто первым отправится в путешествие?",
-
-        "Кто мог бы стать известным блогером?",
-
-        "Кто лучше всех хранит секреты?",
-
-        "Кто способен рассмешить любого?",
-
-        "Кто самый надёжный друг?",
-    ],
-}
-
-
-async def start_quiz(event, kind, qid=None):
-
-    uid = event.from_user.id
-
-    if kind not in ("friend", "love"):
-        return
-
-    if qid:
-
-        item = row(
-            "SELECT * FROM quizzes WHERE id=?",
-            (qid,),
+    if page > 0:
+        navigation.append(
+            btn("◀️", f"inbox:{page-1}")
         )
 
-        if (
-            not item
-            or item["owner"] == uid
-            or row(
-                "SELECT 1 FROM results WHERE quiz=? AND uid=?",
-                (qid, uid),
-            )
-        ):
-
-            await screen(
-                event,
-                "Тест недоступен или уже пройден.",
-                home(),
-            )
-
-            return
-
-    else:
-
-        limit = {
-            "free": 3,
-            "premium": 10,
-            "vip": 30,
-            "business": 100,
-        }[tier(uid)]
-
-        amount = val(
-            """SELECT COUNT(*) FROM quizzes
-               WHERE owner=? AND created>=?""",
-            (uid, day_start()),
+    if offset + limit < total:
+        navigation.append(
+            btn("▶️", f"inbox:{page+1}")
         )
 
-        if amount >= limit:
+    if navigation:
+        lines.append(navigation)
 
-            await screen(
-                event,
-                "🌙 Дневной лимит создания тестов исчерпан.",
-                home(),
-            )
+    lines.append([
+        btn("🔗 Поделиться ссылкой", "links")
+    ])
 
-            return
+    lines.append([btn("🏠 Главная", "home")])
 
-    data = {
-        "kind": kind,
-        "qid": qid,
-        "answers": [],
-        "session": secrets.token_hex(4),
-    }
-
-    state(uid, "quiz", data)
-
-    await question(event, data)
+    await screen(target, text, kb(*lines))
 
 
-async def question(event, data):
+async def read_message(target, uid, message_id):
+    item = row("""
+        SELECT * FROM ot_messages
+        WHERE id=? AND receiver=? AND deleted=0
+    """, (message_id, uid))
 
-    index = len(data["answers"])
-
-    text, options = QUESTIONS[index]
-
-    title = (
-        "💞 Совместимость"
-        if data["kind"] == "love"
-        else "🎯 Проверка дружбы"
-    )
-
-    progress = (
-        "🟣" * index
-        + "⚪" * (10-index)
-    )
-
-    buttons = [
-
-        [
-            btn(
-                name,
-                f"answer:{data['session']}:{index}:{i}",
-            )
-        ]
-
-        for i, name in enumerate(options)
-    ]
-
-    buttons.append(
-        [btn("❌ Отменить", "home")]
-    )
-
-    hint = (
-        "Угадай ответ друга."
-        if data["qid"] and data["kind"] == "friend"
-        else "Выбери свой ответ."
-    )
-
-    await screen(
-        event,
-        f"<b>{title}</b>\n\n"
-        f"{progress}\n\n"
-        f"Вопрос {index+1} из 10\n\n"
-        f"<b>{text}</b>\n\n"
-        f"{hint}\n\n"
-        "Автор увидит имя участника и результат.",
-        kb(*buttons),
-    )
-
-
-async def finish_quiz(event, data):
-
-    uid = event.from_user.id
-
-    clear(uid)
-
-    answers = data["answers"]
-
-    if not data["qid"]:
-
-        code = token()
-
-        qid = sql(
-            """INSERT INTO quizzes
-               (owner,kind,answers,token,created)
-               VALUES(?,?,?,?,?)""",
-            (
-                uid,
-                data["kind"],
-                json.dumps(answers),
-                code,
-                ts(),
-            ),
-        ).lastrowid
-
-        activity(uid, "quiz")
-
-        link = deep("q_" + code)
-
-        await screen(
-            event,
-            "🎉 <b>Твой тест готов!</b>\n\n"
-            "Отправь ссылку друзьям.\n\n"
-            f"<code>{esc(link)}</code>",
-            kb(
-                [share("🎯 Пройди мой тест!", link)],
-                [btn("🏆 Результаты", f"top:{qid}")],
-                [btn("🏠 Главное меню", "home")],
-            ),
-        )
-
-        await media(uid, "winner")
-
+    if not item:
+        await inbox(target, uid)
         return
 
-    quiz = row(
-        "SELECT * FROM quizzes WHERE id=?",
-        (data["qid"],),
+    sql("""
+        UPDATE ot_messages
+        SET is_read=1
+        WHERE id=? AND receiver=?
+    """, (message_id, uid))
+
+    category = CATEGORIES.get(
+        item["category"],
+        "💌 Сообщение"
     )
-
-    if not quiz:
-        return
-
-    original = json.loads(quiz["answers"])
-
-    matches = sum(
-        a == b for a, b in zip(original, answers)
-    )
-
-    score = matches * 10
-
-    inserted = sql(
-        """INSERT OR IGNORE INTO results
-           (quiz,uid,score,answers,created)
-           VALUES(?,?,?,?,?)""",
-        (
-            quiz["id"],
-            uid,
-            score,
-            json.dumps(answers),
-            ts(),
-        ),
-    )
-
-    if not inserted.rowcount:
-
-        await screen(
-            event,
-            "Тест уже пройден.",
-            home(),
-        )
-
-        return
-
-    activity(uid, "quiz")
 
     text = (
-        "🎉 <b>Результат теста</b>\n\n"
-        + "💜" * matches
-        + "🤍" * (10-matches)
-        + f"\n\n💎 <b>{score}%</b>\n\n"
-        + f"Совпадений: {matches} из 10.\n\n"
-        + "Результат носит развлекательный характер."
+        f"<b>{category}</b>\n"
+        f"🕐 {date_text(item['created'])}\n\n"
+        f"{esc(item['body'])}"
     )
 
-    if tier(uid) != "free":
+    lines = []
 
-        text += "\n\n💎 Подробное сравнение:\n"
+    if item["reply"]:
+        text += (
+            "\n\n💬 <b>Твой ответ:</b>\n"
+            f"{esc(item['reply'])}"
+        )
 
-        for i, (a, b) in enumerate(
-            zip(original, answers), 1
-        ):
+    elif not blocked_between(uid, item["sender"]):
+        lines.append([
+            btn("💬 Ответить", f"reply:{message_id}")
+        ])
 
-            icon = "✅" if a == b else "❌"
+    lines.extend([
+        [
+            btn("🚫 Блокировать", f"block:{message_id}"),
+            btn("🚨 Жалоба", f"report:{message_id}")
+        ],
+        [
+            btn("🗑 Удалить", f"delete:{message_id}")
+        ],
+        back("inbox:0")
+    ])
 
-            text += f"\n{icon} Вопрос №{i}"
+    await screen(target, text, kb(*lines))
+
+
+async def reply_start(target, uid, message_id):
+    item = row("""
+        SELECT * FROM ot_messages
+        WHERE id=? AND receiver=?
+        AND deleted=0 AND reply IS NULL
+    """, (message_id, uid))
+
+    if not item:
+        await inbox(target, uid)
+        return
+
+    if blocked_between(uid, item["sender"]):
+        await inbox(target, uid)
+        return
+
+    set_state(
+        uid,
+        "reply",
+        {"id": message_id}
+    )
 
     await screen(
-        event,
-        text,
-        kb(
-            [
-                btn(
-                    "🎯 Создать свой тест",
-                    f"quiz:{data['kind']}",
-                )
-            ],
-            [btn("🏠 Главное меню", "home")],
-        ),
+        target,
+        "💬 <b>Ответить отправителю</b>\n\n"
+        f"{esc(item['body'])}\n\n"
+        "Напиши ответ следующим сообщением.",
+        kb([btn("❌ Отменить", "inbox:0")])
     )
 
-    if score >= 70:
 
-        await media(
-            uid,
-            "hearts" if data["kind"] == "love" else "confetti",
-            True,
+async def send_reply(message, uid, message_id, text):
+    error = validate_text(text)
+
+    if error:
+        await message.answer(esc(error))
+        return
+
+    item = row("""
+        SELECT * FROM ot_messages
+        WHERE id=? AND receiver=?
+        AND deleted=0 AND reply IS NULL
+    """, (message_id, uid))
+
+    if not item or blocked_between(uid, item["sender"]):
+        clear_state(uid)
+
+        await message.answer(
+            "Ответить на сообщение невозможно."
         )
+        return
+
+    result = sql("""
+        UPDATE ot_messages
+        SET reply=?,replied=?
+        WHERE id=? AND receiver=?
+        AND reply IS NULL
+    """, (text, ts(), message_id, uid))
+
+    clear_state(uid)
+
+    if result.rowcount != 1:
+        return
 
     await notify(
-        quiz["owner"],
-        "🎉 <b>Новый результат!</b>\n\n"
-        f"👤 {esc(user(uid)['name'])}\n"
-        f"💜 {score}%",
-        kb(
-            [btn("🏆 Результаты", f"top:{quiz['id']}")]
-        ),
+        item["sender"],
+        "💬 <b>Тебе ответили!</b>\n\n"
+        f"От страницы: {esc(user(uid)['name'])}\n\n"
+        f"{esc(text)}"
+    )
+
+    await message.answer(
+        "✅ Ответ сохранён.",
+        reply_markup=kb(
+            [btn("💌 Входящие", "inbox:0")],
+            [btn("🏠 Главная", "home")]
+        )
     )
 
 
-# =========================================================
-# 9. ЮMONEY
-# =========================================================
+# ============================================================
+# ЖАЛОБЫ И БЛОКИРОВКИ
+# ============================================================
+
+async def message_action(target, uid, action, mid):
+    item = row("""
+        SELECT * FROM ot_messages
+        WHERE id=? AND receiver=?
+        AND deleted=0
+    """, (mid, uid))
+
+    if not item:
+        await inbox(target, uid)
+        return
+
+    if action == "delete":
+        sql("""
+            UPDATE ot_messages
+            SET deleted=1
+            WHERE id=? AND receiver=?
+        """, (mid, uid))
+
+        await inbox(target, uid)
+        return
+
+    if action in {"block", "report"}:
+        sql("""
+            INSERT OR IGNORE INTO ot_blocks(
+                owner,blocked,created
+            ) VALUES(?,?,?)
+        """, (uid, item["sender"], ts()))
+
+    if action == "report":
+        result = sql("""
+            INSERT OR IGNORE INTO ot_reports(
+                reporter,message_id,created
+            ) VALUES(?,?,?)
+        """, (uid, mid, ts()))
+
+        if result.rowcount == 1:
+            await notify(
+                OWNER_ID,
+                "🚨 <b>Новая жалоба</b>\n\n"
+                f"Сообщение №{mid}\n"
+                "Проверь очередь модерации.",
+                kb([btn("🚨 Жалобы", "adm_reports")]),
+                force=True
+            )
+
+        text = (
+            "✅ Жалоба зарегистрирована.\n"
+            "Отправитель заблокирован."
+        )
+
+    else:
+        text = "🚫 Отправитель заблокирован."
+
+    await screen(
+        target,
+        text,
+        kb(back("inbox:0"))
+    )
+
+
+# ============================================================
+# СОЦИАЛЬНЫЙ ПОРТРЕТ
+# ============================================================
+
+async def start_vote(target, uid, token):
+    person = public_user(token)
+
+    if (
+        not person
+        or not person["votes_enabled"]
+        or person["id"] == uid
+        or blocked_between(uid, person["id"])
+    ):
+        await screen(
+            target,
+            "Оставить мнение сейчас нельзя.",
+            kb([btn("🏠 Главная", "home")])
+        )
+        return
+
+    existing = row("""
+        SELECT 1 FROM ot_votes
+        WHERE owner=? AND voter=?
+    """, (person["id"], uid))
+
+    if existing:
+        await screen(
+            target,
+            "✅ Ты уже оставил своё мнение.",
+            kb(
+                [btn("🪞 Мой портрет", "portrait")],
+                [btn("🏠 Главная", "home")]
+            )
+        )
+        return
+
+    data = {
+        "owner": person["id"],
+        "choices": [],
+        "session": secrets.token_hex(4)
+    }
+
+    set_state(uid, "vote", data)
+
+    await vote_screen(target, uid, data)
+
+
+async def vote_screen(target, uid, data):
+    person = user(data["owner"])
+
+    if not person:
+        return
+
+    selected = data["choices"]
+
+    session = data["session"]
+
+    lines = []
+    line = []
+
+    for key, title in QUALITIES.items():
+        text = (
+            "✅ " + title
+            if key in selected else title
+        )
+
+        line.append(
+            btn(text, f"quality:{session}:{key}")
+        )
+
+        if len(line) == 2:
+            lines.append(line)
+            line = []
+
+    if line:
+        lines.append(line)
+
+    if len(selected) == 3:
+        lines.append([
+            btn(
+                "💜 Отправить мнение",
+                f"voteconfirm:{session}"
+            )
+        ])
+
+    lines.append([
+        btn("❌ Отменить", "home")
+    ])
+
+    await screen(
+        target,
+        "🪞 <b>Социальный портрет</b>\n\n"
+        f"Какими качествами обладает "
+        f"<b>{esc(person['name'])}</b>?\n\n"
+        "Выбери ровно три качества.\n\n"
+        f"{progress(len(selected), 3, 3)} "
+        f"{len(selected)} из 3",
+        kb(*lines)
+    )
+
+
+async def select_quality(target, uid, session, key):
+    state, data = get_state(uid)
+
+    if (
+        state != "vote"
+        or data["session"] != session
+        or key not in QUALITIES
+    ):
+        return
+
+    choices = data["choices"]
+
+    if key in choices:
+        choices.remove(key)
+
+    elif len(choices) < 3:
+        choices.append(key)
+
+    set_state(uid, "vote", data)
+
+    await vote_screen(target, uid, data)
+
+
+async def confirm_vote(target, uid, session):
+    state, data = get_state(uid)
+
+    if state != "vote" or data["session"] != session:
+        return
+
+    selected = data["choices"]
+
+    if (
+        len(selected) != 3
+        or len(set(selected)) != 3
+        or any(key not in QUALITIES for key in selected)
+    ):
+        return
+
+    owner = data["owner"]
+    person = user(owner)
+
+    if (
+        not person
+        or person["blocked"]
+        or not person["published"]
+        or not person["votes_enabled"]
+        or blocked_between(uid, owner)
+        or owner == uid
+    ):
+        clear_state(uid)
+        return
+
+    with transaction():
+        result = sql("""
+            INSERT OR IGNORE INTO ot_votes(
+                owner,voter,choices,created
+            ) VALUES(?,?,?,?)
+        """, (
+            owner,
+            uid,
+            json.dumps(selected),
+            ts()
+        ))
+
+        clear_state(uid)
+
+        if result.rowcount == 1:
+            mark_action(uid, "vote")
+
+    if result.rowcount == 1:
+        total = vote_count(owner)
+
+        if total == MIN_VOTES or total % 5 == 0:
+            await notify(
+                owner,
+                "🪞 <b>Твой портрет обновился!</b>\n\n"
+                f"Получено мнений: {total}",
+                kb([
+                    btn("📊 Посмотреть", "portrait")
+                ])
+            )
+
+    await screen(
+        target,
+        "💜 <b>Спасибо за мнение!</b>\n\n"
+        "А каким человеком друзья считают тебя?\n"
+        "Создай свой социальный портрет.",
+        kb(
+            [
+                btn("🪞 Создать мой портрет", "portrait")
+            ],
+            [btn("🏠 Главная", "home")]
+        )
+    )
+
+
+def portrait_results(uid):
+    data = rows("""
+        SELECT choices FROM ot_votes
+        WHERE owner=?
+    """, (uid,))
+
+    count = len(data)
+
+    results = {
+        key: 0 for key in QUALITIES
+    }
+
+    for item in data:
+        for key in json.loads(item["choices"]):
+            if key in results:
+                results[key] += 1
+
+    ranking = sorted(
+        results.items(),
+        key=lambda pair: pair[1],
+        reverse=True
+    )
+
+    return count, ranking
+
+
+async def portrait(target, uid):
+    person = user(uid)
+
+    if not person["published"]:
+        await publish_menu(target, uid)
+        return
+
+    total, ranking = portrait_results(uid)
+
+    text = (
+        "🪞 <b>Мой социальный портрет</b>\n\n"
+        f"👥 Получено мнений: {total}\n\n"
+    )
+
+    if total < MIN_VOTES:
+        text += (
+            f"{progress(total, MIN_VOTES)}\n\n"
+            f"Для формирования портрета нужно "
+            f"минимум {MIN_VOTES} мнения.\n\n"
+            "Поделись персональной ссылкой."
+        )
+
+    else:
+        for key, count in ranking[:7]:
+            if count == 0:
+                continue
+
+            percent = round(count / total * 100)
+
+            text += (
+                f"{QUALITIES[key]} — {percent}%\n"
+                f"{progress(percent, 100)}\n\n"
+            )
+
+        text += (
+            "Это мнение ответивших участников, "
+            "а не психологическая диагностика."
+        )
+
+    await screen(
+        target,
+        text,
+        kb(
+            [
+                btn("🚀 Получить мнения", "share:p")
+            ],
+            [
+                btn("🖼 Карточка для истории", "card")
+            ],
+            [btn("🏠 Главная", "home")]
+        )
+    )
+
+
+# ============================================================
+# ПРОФИЛЬ И СТАТИСТИКА
+# ============================================================
+
+async def stats_menu(target, uid):
+    all_visitors = visitors(uid)
+
+    seven_days = ts() - 7 * 86400
+
+    weekly = val("""
+        SELECT COUNT(DISTINCT visitor)
+        FROM ot_visits
+        WHERE owner=? AND created>=?
+    """, (uid, seven_days))
+
+    answers = received(uid)
+    votes = vote_count(uid)
+
+    invited = val("""
+        SELECT COUNT(*) FROM ot_users
+        WHERE referrer=?
+    """, (uid,))
+
+    active = referrals(uid)
+
+    conversion = (
+        active / invited * 100
+        if invited else 0
+    )
+
+    await screen(
+        target,
+        "📊 <b>Моя статистика</b>\n\n"
+        f"👀 Уникальных посетителей: {all_visitors}\n"
+        f"📅 За 7 дней: {weekly}\n"
+        f"💌 Получено сообщений: {answers}\n"
+        f"🪞 Оставлено мнений: {votes}\n\n"
+        f"👥 Приглашено новых пользователей: {invited}\n"
+        f"✅ Активных друзей: {active}\n"
+        f"📈 Активация: {conversion:.1f}%\n\n"
+        "Учитываются переходы пользователей "
+        "в Telegram по персональным ссылкам.",
+        kb(
+            [btn("🚀 Поделиться", "links")],
+            [btn("🏠 Главная", "home")]
+        )
+    )
+
+
+async def profile(target, uid):
+    item = user(uid)
+
+    count = referrals(uid)
+
+    title = "🌱 Новичок"
+
+    for threshold, name in ACHIEVEMENTS:
+        if count >= threshold:
+            title = name
+
+    published = (
+        "🟢 Открыта"
+        if item["published"]
+        else "🔴 Закрыта"
+    )
+
+    await screen(
+        target,
+        "👤 <b>Мой профиль</b>\n\n"
+        f"💜 {esc(item['name'])}\n"
+        f"🆔 <code>{uid}</code>\n\n"
+        f"🏆 {title}\n"
+        f"👥 Активных друзей: {count}\n"
+        f"💌 Получено сообщений: {received(uid)}\n"
+        f"🪞 Получено мнений: {vote_count(uid)}\n"
+        f"🌐 Страница: {published}\n\n"
+        f"📅 Регистрация: "
+        f"{date_text(item['created'])}",
+        kb(
+            [
+                btn("✏️ Изменить имя", "rename"),
+                btn("🔗 Ссылка", "links")
+            ],
+            [
+                btn("🏆 Достижения", "rewards"),
+                btn("⚙️ Настройки", "settings")
+            ],
+            [btn("🏠 Главная", "home")]
+        )
+    )
+
+
+async def rewards_menu(target, uid):
+    count = referrals(uid)
+
+    text = (
+        "🏆 <b>Мои достижения</b>\n\n"
+        f"👥 Активных друзей: {count}\n\n"
+    )
+
+    next_goal = None
+
+    for threshold, title in ACHIEVEMENTS:
+        icon = "✅" if count >= threshold else "🔒"
+
+        text += f"{icon} {threshold} — {title}\n"
+
+        if count < threshold and next_goal is None:
+            next_goal = threshold
+
+    if next_goal:
+        text += (
+            f"\n{progress(count, next_goal)}\n"
+            f"До следующего достижения: "
+            f"{next_goal - count}"
+        )
+
+    text += (
+        "\n\nАктивным считается новый пользователь, "
+        "который создал страницу, выполнил действие "
+        "и вернулся в другой день."
+    )
+
+    await screen(
+        target,
+        text,
+        kb(
+            [btn("🚀 Пригласить друзей", "links")],
+            [btn("🏠 Главная", "home")]
+        )
+    )
+
+
+# ============================================================
+# НАСТРОЙКИ
+# ============================================================
+
+async def settings_menu(target, uid):
+    clear_state(uid)
+
+    item = user(uid)
+
+    def icon(name):
+        return "✅" if item[name] else "❌"
+
+    lines = [
+        [
+            btn(
+                f"{icon('notifications')} Уведомления",
+                "toggle:notifications"
+            )
+        ],
+        [
+            btn(
+                f"{icon('messages_enabled')} Сообщения",
+                "toggle:messages_enabled"
+            )
+        ],
+        [
+            btn(
+                f"{icon('votes_enabled')} Мнения",
+                "toggle:votes_enabled"
+            )
+        ],
+        [btn("✏️ Изменить имя", "rename")],
+        [btn("🔄 Заменить ссылку", "rotate")],
+        [
+            btn(
+                "🔒 Закрыть страницу"
+                if item["published"] else
+                "💜 Открыть страницу",
+                "unpublish"
+                if item["published"] else
+                "publish"
+            )
+        ]
+    ]
+
+    if SUPPORT and SUPPORT != "your_username":
+        lines.append([
+            url_btn(
+                "💬 Поддержка",
+                f"https://t.me/{SUPPORT}"
+            )
+        ])
+
+    lines.append([btn("🏠 Главная", "home")])
+
+    await screen(
+        target,
+        "⚙️ <b>Настройки</b>\n\n"
+        "Управляй своей страницей и уведомлениями.\n"
+        "При замене ссылки старый адрес "
+        "перестанет работать.",
+        kb(*lines)
+    )
+
+
+# ============================================================
+# ГЕНЕРАЦИЯ КАРТОЧЕК
+# ============================================================
+
+def find_font(size):
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/"
+        "DejaVuSans-Bold.ttf",
+
+        "/usr/share/fonts/truetype/liberation2/"
+        "LiberationSans-Bold.ttf",
+
+        str(BASE / "font.ttf")
+    ]
+
+    for path in candidates:
+        if Path(path).exists():
+            return ImageFont.truetype(path, size)
+
+    raise RuntimeError(
+        "На сервере отсутствует шрифт с кириллицей"
+    )
+
+
+def create_story_card(name, url, total, ranking):
+    width = 1080
+    height = 1920
+
+    image = Image.new(
+        "RGB", (width, height), "#281044"
+    )
+
+    draw = ImageDraw.Draw(image)
+
+    for y in range(height):
+        ratio = y / height
+
+        color = (
+            int(47 + 52 * ratio),
+            int(20 + 14 * ratio),
+            int(85 + 82 * ratio)
+        )
+
+        draw.line(
+            (0, y, width, y),
+            fill=color
+        )
+
+    draw.rounded_rectangle(
+        (55, 85, 1025, 1835),
+        radius=65,
+        fill="#361958",
+        outline="#B889FF",
+        width=4
+    )
+
+    title_font = find_font(64)
+    name_font = find_font(54)
+    normal_font = find_font(38)
+    small_font = find_font(30)
+
+    def centered(text, y, font, color="#FFFFFF"):
+        box = draw.textbbox(
+            (0, 0), text, font=font
+        )
+
+        text_width = box[2] - box[0]
+
+        draw.text(
+            ((width - text_width) / 2, y),
+            text,
+            font=font,
+            fill=color
+        )
+
+    centered(
+        "ОТКРОВЕННО",
+        165,
+        title_font,
+        "#D7B8FF"
+    )
+
+    safe_name = "".join(
+        c for c in name
+        if c.isalnum() or c in " -_."
+    )[:20]
+
+    centered(
+        safe_name or "Моя страница",
+        310,
+        name_font
+    )
+
+    if total >= MIN_VOTES:
+        centered(
+            "КАКИМ МЕНЯ ВИДЯТ?",
+            460,
+            normal_font
+        )
+
+        y = 600
+
+        for key, count in ranking[:4]:
+            if count <= 0:
+                continue
+
+            label = QUALITIES[key].split(" ", 1)[1]
+
+            percent = round(count / total * 100)
+
+            draw.text(
+                (135, y),
+                f"{label} — {percent}%",
+                font=normal_font,
+                fill="white"
+            )
+
+            draw.rounded_rectangle(
+                (135, y + 65, 945, y + 88),
+                radius=10,
+                fill="#593C78"
+            )
+
+            if percent > 0:
+                draw.rounded_rectangle(
+                    (
+                        135,
+                        y + 65,
+                        135 + int(810 * percent / 100),
+                        y + 88
+                    ),
+                    radius=10,
+                    fill="#CC98FF"
+                )
+
+            y += 125
+
+    else:
+        centered(
+            "СКАЖИ МНЕ ТО,",
+            560,
+            normal_font
+        )
+
+        centered(
+            "ЧТО ДАВНО ХОТЕЛ",
+            635,
+            normal_font
+        )
+
+        centered(
+            "СКАЗАТЬ",
+            710,
+            normal_font
+        )
+
+        centered(
+            "Я не увижу твоё имя.",
+            880,
+            small_font,
+            "#D7B8FF"
+        )
+
+    centered(
+        "Оставь своё мнение",
+        1130,
+        normal_font
+    )
+
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=(
+            qrcode.constants.ERROR_CORRECT_M
+        ),
+        box_size=10,
+        border=4
+    )
+
+    qr.add_data(url)
+    qr.make(fit=True)
+
+    qr_image = qr.make_image(
+        fill_color="#241037",
+        back_color="white"
+    ).convert("RGB")
+
+    qr_image = qr_image.resize(
+        (390, 390),
+        Image.Resampling.NEAREST
+    )
+
+    image.paste(
+        qr_image,
+        ((width - 390) // 2, 1250)
+    )
+
+    centered(
+        "Отсканируй QR-код",
+        1690,
+        small_font,
+        "#D7B8FF"
+    )
+
+    buffer = io.BytesIO()
+
+    image.save(
+        buffer,
+        format="JPEG",
+        quality=90,
+        optimize=True
+    )
+
+    return buffer.getvalue()
+
+
+async def send_card(target, uid):
+    item = user(uid)
+
+    if not item["published"]:
+        await publish_menu(target, uid)
+        return
+
+    if not GRAPHICS_AVAILABLE:
+        await screen(
+            target,
+            "Генерация изображений недоступна. "
+            "Проверь установку Pillow и qrcode.",
+            kb(back("links"))
+        )
+        return
+
+    last = LAST_CARD.get(uid, 0)
+
+    if time.monotonic() - last < 45:
+        await screen(
+            target,
+            "Новая карточка будет доступна "
+            "через 45 секунд.",
+            kb(back("links"))
+        )
+        return
+
+    LAST_CARD[uid] = time.monotonic()
+
+    total, ranking = portrait_results(uid)
+
+    url = deep(item["token"], "p")
+
+    try:
+        async with GRAPHICS_LOCK:
+            image = await asyncio.to_thread(
+                create_story_card,
+                item["name"],
+                url,
+                total,
+                ranking
+            )
+
+        await bot.send_photo(
+            uid,
+            BufferedInputFile(
+                image,
+                filename="otkrovenno.jpg"
+            ),
+            caption=(
+                "💜 Твоя карточка готова!\n\n"
+                "Сохрани её и опубликуй "
+                "в социальных сетях.\n\n"
+                f"🔗 <code>{esc(url)}</code>"
+            ),
+            reply_markup=kb(
+                [btn("🔗 Мои ссылки", "links")],
+                [btn("🏠 Главная", "home")]
+            )
+        )
+
+    except Exception as exc:
+        log.warning(
+            "Ошибка создания карточки: %s",
+            type(exc).__name__
+        )
+
+        await screen(
+            target,
+            "Не удалось создать карточку. "
+            "Проверь наличие кириллического "
+            "шрифта на сервере.",
+            kb(back("links"))
+        )
+
+
+# ============================================================
+# ЮMONEY — ДИАГНОСТИКА КОШЕЛЬКА
+# ============================================================
+
+WALLET = {
+    "ok": False,
+    "status": "Не проверялся",
+    "balance": "—",
+    "checked": 0
+}
+
+WALLET_LOCK = asyncio.Lock()
+
 
 class WalletError(Exception):
     pass
 
 
-async def ym_request(session, method, params=None):
+async def ym_request(method, data=None):
+    if not YM_TOKEN:
+        raise WalletError("Не указан OAuth-токен")
 
     headers = {
-        "Authorization": f"Bearer {YM_TOKEN}",
-        "Accept": "application/json",
+        "Authorization": "Bearer " + YM_TOKEN,
+        "Accept": "application/json"
     }
 
-    async with session.post(
-        f"https://yoomoney.ru/api/{method}",
-        headers=headers,
-        data=params or {},
-        allow_redirects=False,
-    ) as response:
+    try:
+        async with HTTP.post(
+            "https://yoomoney.ru/api/" + method,
+            headers=headers,
+            data=data or {},
+            allow_redirects=False
+        ) as response:
 
-        if response.status != 200:
+            if response.status == 401:
+                raise WalletError(
+                    "HTTP 401 — токен отклонён"
+                )
 
-            raise WalletError(
-                f"HTTP {response.status}"
+            if response.status == 403:
+                raise WalletError(
+                    "HTTP 403 — нет разрешений"
+                )
+
+            if response.status == 429:
+                raise WalletError(
+                    "HTTP 429 — превышен лимит запросов"
+                )
+
+            if response.status != 200:
+                raise WalletError(
+                    f"HTTP {response.status}"
+                )
+
+            result = await response.json(
+                content_type=None,
+                loads=lambda text: json.loads(
+                    text,
+                    parse_float=Decimal
+                )
             )
 
-        result = await response.json(
-            content_type=None
-        )
+    except WalletError:
+        raise
 
-        if not isinstance(result, dict):
+    except (
+        aiohttp.ClientError,
+        asyncio.TimeoutError,
+        ValueError
+    ):
+        raise WalletError("Ошибка соединения с ЮMoney")
 
-            raise WalletError("invalid_response")
+    if not isinstance(result, dict):
+        raise WalletError("Некорректный ответ API")
 
-        if result.get("error"):
+    if result.get("error"):
+        code = str(result["error"])
 
-            code = str(result["error"])
+        if code == "invalid_token":
+            raise WalletError("Недействительный токен")
 
-            if not re.fullmatch(
-                r"[A-Za-z0-9_-]{1,64}",
-                code,
-            ):
+        if code == "insufficient_scope":
+            raise WalletError(
+                "Недостаточно разрешений OAuth"
+            )
 
-                code = "api_error"
+        raise WalletError("Ошибка API кошелька")
 
-            raise WalletError(code)
-
-        return result
+    return result
 
 
 async def check_wallet():
-
-    global YM_STATUS, YM_BALANCE, YM_LAST_CHECK
-
     async with WALLET_LOCK:
-
-        YM_LAST_CHECK = ts()
-
-        YM_BALANCE = None
+        WALLET["checked"] = ts()
 
         if not YM_ENABLED:
-
-            YM_STATUS = "Отключён"
-
-            return
-
-        if (
-            not YM_TOKEN
-            or not YM_WALLET.isdigit()
-            or "ТОКЕН" in YM_TOKEN
-            or "ВСТАВЬ" in YM_TOKEN
-        ):
-
-            YM_STATUS = "Не заполнены настройки"
-
+            WALLET["ok"] = False
+            WALLET["status"] = "Отключён"
             return
 
         try:
+            info = await ym_request("account-info")
 
-            timeout = aiohttp.ClientTimeout(total=30)
-
-            async with aiohttp.ClientSession(
-                timeout=timeout
-            ) as session:
-
-                info = await ym_request(
-                    session,
-                    "account-info",
+            if str(info.get("account")) != YM_WALLET:
+                raise WalletError(
+                    "Номер кошелька не совпадает с токеном"
                 )
 
-                if str(info.get("account", "")) != YM_WALLET:
-
-                    raise WalletError("wallet_mismatch")
-
-                raw_balance = info.get("balance")
-
-                if raw_balance is not None:
-
-                    try:
-
-                        balance = Decimal(str(raw_balance))
-
-                        if balance.is_finite():
-
-                            YM_BALANCE = str(balance)
-
-                    except InvalidOperation:
-
-                        pass
-
-                checkpoint_key = (
-                    f"wallet_checkpoint:{YM_WALLET}"
-                )
-
-                init_key = (
-                    f"wallet_initialized:{YM_WALLET}"
-                )
-
-                checkpoint = setting(
-                    checkpoint_key
-                )
-
-                initialized = (
-                    setting(init_key) == "1"
-                )
-
-                collected = []
-
-                cursor = None
-                newest = None
-                found = False
-                exhausted = False
-
-                for _ in range(20):
-
-                    params = {
-                        "type": "deposition",
-                        "records": "50",
-                    }
-
-                    if cursor is not None:
-
-                        params["start_record"] = str(cursor)
-
-                    response = await ym_request(
-                        session,
-                        "operation-history",
-                        params,
-                    )
-
-                    operations = response.get(
-                        "operations"
-                    )
-
-                    if not isinstance(operations, list):
-
-                        raise WalletError(
-                            "invalid_history"
-                        )
-
-                    for item in operations:
-
-                        if (
-                            item.get("status") != "success"
-                            or item.get("direction") != "in"
-                        ):
-
-                            continue
-
-                        oid = str(
-                            item.get("operation_id") or ""
-                        )
-
-                        if not oid:
-                            continue
-
-                        if newest is None:
-                            newest = oid
-
-                        if oid == checkpoint:
-
-                            found = True
-
-                            break
-
-                        try:
-
-                            amount = Decimal(
-                                str(item["amount"])
-                            )
-
-                        except (
-                            KeyError,
-                            InvalidOperation,
-                            ValueError,
-                        ):
-
-                            raise WalletError(
-                                "invalid_amount"
-                            )
-
-                        if not amount.is_finite() or amount <= 0:
-
-                            raise WalletError(
-                                "invalid_amount"
-                            )
-
-                        collected.append(
-                            (
-                                oid,
-                                str(amount),
-                                str(item.get("datetime", "")),
-                            )
-                        )
-
-                    if found:
-                        break
-
-                    next_cursor = response.get(
-                        "next_record"
-                    )
-
-                    if next_cursor is None or next_cursor == "":
-
-                        exhausted = True
-
-                        break
-
-                    if not initialized and newest:
-                        break
-
-                    if str(next_cursor) == str(cursor):
-
-                        raise WalletError(
-                            "pagination_error"
-                        )
-
-                    cursor = next_cursor
-
-                if initialized and checkpoint and not found:
-
-                    raise WalletError(
-                        "checkpoint_not_found"
-                    )
-
-                if initialized and not checkpoint and not exhausted:
-
-                    raise WalletError("history_limit")
-
-                if not initialized and not newest and not exhausted:
-
-                    raise WalletError("history_limit")
-
-                with transaction():
-
-                    for oid, amount, date in reversed(
-                        collected
-                    ):
-
-                        sql(
-                            """INSERT OR IGNORE
-                               INTO wallet_operations
-                               (wallet,operation_id,amount,
-                                operation_date,notified,created)
-                               VALUES(?,?,?,?,?,?)""",
-                            (
-                                YM_WALLET,
-                                oid,
-                                amount,
-                                date,
-                                0 if initialized else 1,
-                                ts(),
-                            ),
-                        )
-
-                    if newest:
-
-                        save(checkpoint_key, newest)
-
-                    save(init_key, "1")
-
-                YM_STATUS = "✅ Подключён"
-
-                pending = rows(
-                    """SELECT * FROM wallet_operations
-                       WHERE wallet=? AND notified=0
-                       ORDER BY created LIMIT 30""",
-                    (YM_WALLET,),
-                )
-
-                for item in pending:
-
-                    delivered = await notify(
-                        OWNER,
-                        "💳 <b>Поступление ЮMoney</b>\n\n"
-                        f"💰 {esc(item['amount'])} ₽\n"
-                        f"📅 {esc(item['operation_date'])}\n"
-                        f"🧾 <code>{esc(item['operation_id'])}</code>\n\n"
-                        "Поступление на кошелёк не является "
-                        "автоматически подтверждённой выручкой.",
-                        force=True,
-                    )
-
-                    if not delivered:
-                        break
-
-                    sql(
-                        """UPDATE wallet_operations
-                           SET notified=1
-                           WHERE wallet=? AND operation_id=?""",
-                        (
-                            YM_WALLET,
-                            item["operation_id"],
-                        ),
-                    )
-
-        except WalletError as error:
-
-            errors = {
-
-                "HTTP 401": (
-                    "❌ HTTP 401 — проверь OAuth-токен"
-                ),
-
-                "HTTP 403": (
-                    "❌ HTTP 403 — доступ запрещён"
-                ),
-
-                "HTTP 429": (
-                    "⚠️ HTTP 429 — слишком много запросов"
-                ),
-
-                "invalid_token": (
-                    "❌ Недействительный OAuth-токен"
-                ),
-
-                "insufficient_scope": (
-                    "❌ Недостаточно разрешений"
-                ),
-
-                "wallet_mismatch": (
-                    "❌ Токен от другого кошелька"
-                ),
-
-                "checkpoint_not_found": (
-                    "⚠️ Необходима ручная сверка истории"
-                ),
-
-                "history_limit": (
-                    "⚠️ Превышен предел проверки истории"
-                ),
-            }
-
-            YM_STATUS = errors.get(
-                str(error),
-                "⚠️ " + str(error),
+            balance = Decimal(
+                str(info["balance"])
             )
 
-            log.warning("ЮMoney: %s", YM_STATUS)
+            if not balance.is_finite():
+                raise WalletError(
+                    "Некорректный баланс"
+                )
 
-        except Exception as error:
+            history = await ym_request(
+                "operation-history",
+                {
+                    "type": "deposition",
+                    "records": "3"
+                }
+            )
 
-            YM_STATUS = "⚠️ Ошибка соединения или ответа API"
+            if not isinstance(
+                history.get("operations"), list
+            ):
+                raise WalletError(
+                    "Нет доступа к истории операций"
+                )
+
+            WALLET["ok"] = True
+            WALLET["balance"] = f"{balance:.2f} ₽"
+            WALLET["status"] = "Подключён"
+
+            log.info("ЮMoney: подключение успешно")
+
+        except (
+            WalletError,
+            InvalidOperation,
+            KeyError
+        ) as exc:
+
+            WALLET["ok"] = False
+            WALLET["balance"] = "—"
+
+            WALLET["status"] = (
+                str(exc)
+                if isinstance(exc, WalletError)
+                else "Ошибка формата данных кошелька"
+            )
 
             log.warning(
                 "ЮMoney: %s",
-                type(error).__name__,
+                WALLET["status"]
             )
 
 
 async def wallet_loop():
-
     while True:
+        try:
+            await check_wallet()
 
-        await check_wallet()
+        except asyncio.CancelledError:
+            raise
 
-        if (
-            "401" in YM_STATUS
-            or "Недействительный" in YM_STATUS
-            or "Недостаточно" in YM_STATUS
-            or "другого кошелька" in YM_STATUS
-        ):
+        except Exception:
+            log.exception("Ошибка проверки ЮMoney")
 
-            delay = max(1800, YM_INTERVAL)
-
-        else:
-
-            delay = YM_INTERVAL
+        delay = (
+            YM_INTERVAL
+            if WALLET["ok"] else 1800
+        )
 
         await asyncio.sleep(delay)
 
 
-def wallet_text():
-
-    masked = (
-        "****" + YM_WALLET[-4:]
-        if YM_WALLET else "Не указан"
-    )
-
-    balance = (
-        f"{esc(YM_BALANCE)} ₽"
-        if YM_BALANCE is not None
-        else "Недоступен"
-    )
-
-    checked = (
-        fmt_date(YM_LAST_CHECK)
-        if YM_LAST_CHECK else "Ещё не проверялся"
-    )
-
-    operations = val(
-        """SELECT COUNT(*) FROM wallet_operations
-           WHERE wallet=?""",
-        (YM_WALLET,),
-    )
+def wallet_mask():
+    if len(YM_WALLET) < 10:
+        return "Не настроен"
 
     return (
-        "💳 <b>ФИНАНСОВЫЙ ЦЕНТР</b>\n\n"
-        f"👛 Кошелёк: {esc(masked)}\n"
-        f"🔐 Статус: {esc(YM_STATUS)}\n"
-        f"💰 Баланс: {balance}\n"
-        f"🕐 Проверка: {checked}\n"
-        f"📋 Сохранено операций: {operations}\n\n"
-        "━━━━━━━━━━━━━━━━\n\n"
-        "Режим: мониторинг собственного кошелька.\n"
-        "Коммерческие платежи не подключены."
+        YM_WALLET[:5]
+        + "••••••"
+        + YM_WALLET[-4:]
     )
 
 
-# =========================================================
-# 10. АДМИНИСТРАТОР
-# =========================================================
+async def wallet_menu(target):
+    status = "🟢" if WALLET["ok"] else "🔴"
 
-def statistics():
+    await screen(
+        target,
+        "💳 <b>Мой ЮMoney</b>\n\n"
+        f"👛 {wallet_mask()}\n"
+        f"💰 Баланс: {esc(WALLET['balance'])}\n"
+        f"{status} {esc(WALLET['status'])}\n"
+        f"🕐 Проверка: {date_text(WALLET['checked'])}\n\n"
+        "🛍 Коммерческие платежи: не подключены.\n\n"
+        "Баланс кошелька не является "
+        "выручкой проекта.",
+        kb(
+            [btn("🔄 Проверить", "adm_wallet_check")],
+            back("admin")
+        )
+    )
 
+
+# ============================================================
+# АДМИНИСТРАТИВНАЯ ПАНЕЛЬ
+# ============================================================
+
+def admin_statistics():
     total = val(
-        "SELECT COUNT(*) FROM users"
+        "SELECT COUNT(*) FROM ot_users"
     )
 
-    new = val(
-        "SELECT COUNT(*) FROM users WHERE created>=?",
-        (day_start(),),
+    active = val("""
+        SELECT COUNT(*) FROM ot_users
+        WHERE seen>=?
+    """, (day_start(),))
+
+    registered = val("""
+        SELECT COUNT(*) FROM ot_users
+        WHERE created>=?
+    """, (day_start(),))
+
+    pages = val("""
+        SELECT COUNT(*) FROM ot_users
+        WHERE published=1 AND blocked=0
+    """)
+
+    messages = val("""
+        SELECT COUNT(*) FROM ot_messages
+    """)
+
+    day_messages = val("""
+        SELECT COUNT(*) FROM ot_messages
+        WHERE created>=?
+    """, (day_start(),))
+
+    votes = val(
+        "SELECT COUNT(*) FROM ot_votes"
     )
 
-    active = val(
-        "SELECT COUNT(*) FROM users WHERE seen>=?",
-        (day_start(),),
-    )
+    invited = val("""
+        SELECT COUNT(*) FROM ot_users
+        WHERE referrer IS NOT NULL
+    """)
 
-    refs = val(
-        """SELECT COUNT(*) FROM users
-           WHERE referrer IS NOT NULL AND activated=1"""
-    )
+    activated = val("""
+        SELECT COUNT(*) FROM ot_users
+        WHERE referrer IS NOT NULL
+        AND active=1 AND blocked=0
+    """)
 
-    pending = val(
-        """SELECT COUNT(*) FROM users
-           WHERE referrer IS NOT NULL AND activated=0"""
-    )
+    reports = val("""
+        SELECT COUNT(*) FROM ot_reports
+        WHERE status='new'
+    """)
 
-    companies = val(
-        "SELECT COUNT(*) FROM companies"
-    )
-
-    games = val(
-        "SELECT COUNT(*) FROM results"
-    )
-
-    gifts = val(
-        "SELECT COUNT(*) FROM virtual_gifts"
-    )
-
-    bonus = val(
-        """SELECT COUNT(DISTINCT uid)
-           FROM bonus_access WHERE expires>?""",
-        (ts(),),
+    conversion = (
+        activated / invited * 100
+        if invited else 0
     )
 
     return (
-        "👑 <b>ДАРИМВМЕСТЕ 5.0</b>\n\n"
-        "📊 <b>БИЗНЕС-ЦЕНТР</b>\n\n"
-        f"👥 Всего пользователей: {total}\n"
-        f"🆕 Новых сегодня: {new}\n"
-        f"🔥 Активных сегодня: {active}\n\n"
-        f"🚀 Активных рефералов: {refs}\n"
-        f"⏳ Ожидают активацию: {pending}\n\n"
-        f"👥 Компаний: {companies}\n"
-        f"🎯 Пройдено тестов: {games}\n"
-        f"🎁 Подарков: {gifts}\n"
-        f"💎 Активных бонусных тарифов: {bonus}\n\n"
-        "━━━━━━━━━━━━━━━━\n\n"
-        f"💳 ЮMoney: {esc(YM_STATUS)}\n"
-        "💰 Платные тарифы: не подключены\n\n"
-        "🎯 Цель: 1 000 000 ₽ в месяц"
+        "👑 <b>Откровенно | Бизнес-центр</b>\n\n"
+        "👥 <b>Аудитория</b>\n"
+        f"Всего: {number(total)}\n"
+        f"Сегодня онлайн: {number(active)}\n"
+        f"Новых сегодня: {number(registered)}\n"
+        f"Создано страниц: {number(pages)}\n\n"
+        "💌 <b>Активность</b>\n"
+        f"Сообщений: {number(messages)}\n"
+        f"Сегодня: {number(day_messages)}\n"
+        f"Мнений: {number(votes)}\n\n"
+        "🚀 <b>Распространение</b>\n"
+        f"Приглашено: {number(invited)}\n"
+        f"Активировано: {number(activated)}\n"
+        f"Активация: {conversion:.1f}%\n\n"
+        "💰 <b>Финансы</b>\n"
+        f"ЮMoney: {esc(WALLET['balance'])}\n"
+        "Продажи: не подключены\n"
+        f"Цель: {number(MONTHLY_TARGET)} ₽\n\n"
+        f"🚨 Жалоб: {reports}"
     )
 
 
-def admin_keyboard():
-
-    return kb(
-
-        [btn("📊 Обновить статистику", "admin")],
-
-        [btn("💳 ЮMoney и диагностика", "wallet")],
-
-        [btn("📥 История поступлений", "operations")],
-
-        [btn("💎 Выдать бонусный тариф", "grant")],
-
-        [btn("🎁 Начислить кристаллы", "addcoins")],
-
-        [btn("🔍 Найти пользователя", "find")],
-
-        [
-            btn("🚫 Заблокировать", "ban"),
-            btn("✅ Разблокировать", "unban"),
-        ],
-
-        [btn("💾 Резервная копия", "backup")],
-
-        [btn("🖥 Сервер", "server")],
-
-        [btn("🎨 Проверить оформление", "design")],
-
-        [btn("🏠 Главное меню", "home")],
+async def admin_menu(target):
+    await screen(
+        target,
+        admin_statistics(),
+        kb(
+            [
+                btn("📊 Обновить", "admin"),
+                btn("💳 ЮMoney", "adm_wallet")
+            ],
+            [
+                btn("🚨 Жалобы", "adm_reports"),
+                btn("🚀 Рефералы", "adm_refs")
+            ],
+            [
+                btn("🖥 Сервер", "adm_server"),
+                btn("💾 Бэкап", "adm_backup")
+            ],
+            [btn("🏠 Главная", "home")]
+        )
     )
+
+
+async def admin_referrals(target):
+    data = rows("""
+        SELECT
+            p.name AS name,
+            COUNT(c.id) AS total
+        FROM ot_users p
+        JOIN ot_users c
+            ON c.referrer=p.id
+        WHERE c.active=1
+        AND c.blocked=0
+        AND p.blocked=0
+        GROUP BY p.id
+        ORDER BY total DESC
+        LIMIT 15
+    """)
+
+    text = "🚀 <b>Лучшие распространители</b>\n\n"
+
+    if not data:
+        text += "Активных рефералов пока нет."
+
+    for i, item in enumerate(data, 1):
+        text += (
+            f"{i}. {esc(item['name'])} "
+            f"— {item['total']}\n"
+        )
+
+    await screen(
+        target,
+        text,
+        kb(back("admin"))
+    )
+
+
+async def admin_reports(target):
+    item = row("""
+        SELECT
+            r.id AS report_id,
+            m.body,
+            m.sender,
+            m.created
+        FROM ot_reports r
+        JOIN ot_messages m
+            ON m.id=r.message_id
+        WHERE r.status='new'
+        ORDER BY r.id
+        LIMIT 1
+    """)
+
+    if not item:
+        await screen(
+            target,
+            "✅ Необработанных жалоб нет.",
+            kb(back("admin"))
+        )
+        return
+
+    report_id = item["report_id"]
+
+    await screen(
+        target,
+        "🚨 <b>Очередь модерации</b>\n\n"
+        f"Жалоба №{report_id}\n"
+        f"Дата: {date_text(item['created'])}\n\n"
+        f"{esc(item['body'])}",
+        kb(
+            [
+                btn(
+                    "🚫 Заблокировать нарушителя",
+                    f"adm_ban:{report_id}"
+                )
+            ],
+            [
+                btn(
+                    "✅ Закрыть жалобу",
+                    f"adm_close:{report_id}"
+                )
+            ],
+            back("admin")
+        )
+    )
+
+
+async def resolve_report(target, report_id, ban):
+    item = row("""
+        SELECT r.*,m.sender
+        FROM ot_reports r
+        JOIN ot_messages m
+            ON m.id=r.message_id
+        WHERE r.id=? AND r.status='new'
+    """, (report_id,))
+
+    if item:
+        with transaction():
+            if ban and item["sender"] != OWNER_ID:
+                sql("""
+                    UPDATE ot_users
+                    SET blocked=1,published=0
+                    WHERE id=?
+                """, (item["sender"],))
+
+            sql("""
+                UPDATE ot_reports
+                SET status=?
+                WHERE id=?
+            """, (
+                "banned" if ban else "closed",
+                report_id
+            ))
+
+    await admin_reports(target)
 
 
 def server_info():
-
     disk = shutil.disk_usage(BASE)
 
-    ram = "Нет данных"
+    memory = "Не определено"
 
     try:
-
-        for line in Path(
+        lines = Path(
             "/proc/self/status"
-        ).read_text().splitlines():
+        ).read_text().splitlines()
 
+        for line in lines:
             if line.startswith("VmRSS:"):
-
-                ram = (
-                    f"{int(line.split()[1])/1024:.1f} МБ"
+                memory = (
+                    f"{int(line.split()[1]) / 1024:.1f} МБ"
                 )
-
                 break
 
-    except (OSError, ValueError, IndexError):
-
+    except OSError:
         pass
 
-    size = 0
+    db_size = 0
 
-    for path in (
-        DB_PATH,
-        Path(str(DB_PATH) + "-wal"),
-        Path(str(DB_PATH) + "-shm"),
-    ):
+    for suffix in ("", "-wal", "-shm"):
+        path = Path(str(DB_PATH) + suffix)
 
-        try:
-            size += path.stat().st_size
-        except OSError:
-            pass
+        if path.exists():
+            db_size += path.stat().st_size
 
     return (
         "🖥 <b>Состояние сервера</b>\n\n"
-        f"⚙️ Видимых ядер: {os.cpu_count()}\n"
-        f"🧠 RAM процесса: {ram}\n"
-        f"💾 Свободно: {disk.free/1024**3:.2f} ГБ\n"
-        f"🗄 SQLite: {size/1024**2:.2f} МБ\n"
-        f"🎨 Файлов графики: {len(list(ASSETS.iterdir()))}\n"
-        f"⏱ Время работы: {timedelta(seconds=ts()-STARTED)}\n\n"
-        "🟢 Процесс работает"
+        f"📦 Версия: {VERSION}\n"
+        f"🧠 Память процесса: {memory}\n"
+        f"💾 Размер базы: {db_size / 1024**2:.2f} МБ\n"
+        f"📀 Свободно: {disk.free / 1024**3:.2f} ГБ\n"
+        f"🌐 Сайт: {'включён' if WEB_ENABLED else 'выключен'}\n"
+        f"🖼 Графика: {'доступна' if GRAPHICS_AVAILABLE else 'нет'}"
     )
 
 
-# =========================================================
-# 11. РЕЗЕРВНЫЕ КОПИИ
-# =========================================================
+# ============================================================
+# РЕЗЕРВНЫЕ КОПИИ
+# ============================================================
 
-def make_backup():
-
-    if shutil.disk_usage(BASE).free < max(
-        100 * 1024**2,
-        DB_PATH.stat().st_size * 2,
-    ):
-
-        raise RuntimeError("Недостаточно места")
-
-    name = now().strftime(
-        "darim5_%Y%m%d_%H%M%S_%f.db"
+def create_backup():
+    name = (
+        "otkrovenno_"
+        + now().strftime("%Y%m%d_%H%M%S_%f")
+        + ".db"
     )
 
     path = BACKUPS / name
 
     source = sqlite3.connect(DB_PATH)
-    target = sqlite3.connect(path)
+    destination = sqlite3.connect(path)
 
     try:
+        source.backup(destination)
 
-        source.backup(target)
-
-        check = target.execute(
+        result = destination.execute(
             "PRAGMA quick_check"
         ).fetchone()
 
-        if not check or check[0] != "ok":
-
+        if not result or result[0] != "ok":
             raise RuntimeError(
-                "Проверка SQLite не пройдена"
+                "Ошибка проверки резервной копии"
             )
 
     finally:
-
-        target.close()
+        destination.close()
         source.close()
 
     cutoff = ts() - BACKUP_KEEP * 86400
 
-    for old in BACKUPS.glob("darim5_*.db"):
-
+    for old in BACKUPS.glob("otkrovenno_*.db"):
         if old.stat().st_mtime < cutoff:
-
             old.unlink(missing_ok=True)
 
     return path
 
 
-async def backup():
+# ============================================================
+# АВТОПИЛОТ
+# ============================================================
 
-    async with BACKUP_LOCK:
+async def autopilot():
+    while True:
+        try:
+            current = now()
 
-        return await asyncio.to_thread(
-            make_backup
-        )
-
-
-# =========================================================
-# 12. ОБРАБОТКА ССЫЛОК
-# =========================================================
-
-async def start_event(message, payload):
-
-    uid = message.from_user.id
-
-    kind, _, code = payload.partition("_")
-
-    target = None
-    ref = None
-
-    if kind in ("a", "r", "g") and code:
-
-        target = row(
-            """SELECT * FROM users
-               WHERE token=? AND blocked=0""",
-            (code,),
-        )
-
-        if target:
-
-            ref = target["id"]
-
-    elif kind == "q":
-
-        target = row(
-            """SELECT q.* FROM quizzes q
-               JOIN users u ON u.id=q.owner
-               WHERE q.token=? AND u.blocked=0""",
-            (code,),
-        )
-
-        if target:
-
-            ref = target["owner"]
-
-    elif kind == "c" and len(code) == 41:
-
-        company_code = code[:20]
-        inviter_code = code[21:]
-
-        if code[20] == "_":
-
-            target = row(
-                """SELECT * FROM companies
-                   WHERE token=?""",
-                (company_code,),
-            )
-
-            inviter = row(
-                """SELECT * FROM users
-                   WHERE token=? AND blocked=0""",
-                (inviter_code,),
-            )
-
-            if target and inviter and company_member(
-                target["id"],
-                inviter["id"],
+            if (
+                current.hour >= DAILY_REPORT_HOUR
+                and setting("daily_report") != today()
             ):
-
-                ref = inviter["id"]
-
-            else:
-
-                target = None
-
-    new = register(message.from_user, ref)
-
-    person = user(uid)
-
-    if person["blocked"]:
-
-        await message.answer("Доступ ограничен.")
-
-        return
-
-    clear(uid)
-
-    if new:
-
-        await media(uid, "welcome")
-
-        await message.answer(
-            "🎉 <b>Добро пожаловать!</b>\n\n"
-            f"Тебе начислено "
-            f"<b>{person['crystals']} кристаллов</b>!"
-        )
-
-    if target and kind == "q":
-
-        await start_quiz(
-            message,
-            target["kind"],
-            target["id"],
-        )
-
-        return
-
-    if target and kind == "a":
-
-        if (
-            target["id"] == uid
-            or not target["anonymous_enabled"]
-        ):
-
-            await main_menu(message)
-
-            return
-
-        buttons = [
-
-            [
-                btn(
-                    text,
-                    f"wish:{target['id']}:{index}",
+                delivered = await notify(
+                    OWNER_ID,
+                    "📊 <b>Ежедневный отчёт</b>\n\n"
+                    + admin_statistics(),
+                    force=True
                 )
-            ]
 
-            for index, text in enumerate(MESSAGES)
-        ]
+                if delivered:
+                    save("daily_report", today())
 
-        buttons.append(
-            [btn("🏠 Главное меню", "home")]
-        )
+            if (
+                current.hour >= BACKUP_HOUR
+                and setting("daily_backup") != today()
+            ):
+                await asyncio.to_thread(
+                    create_backup
+                )
 
-        await screen(
-            message,
-            "💌 Выбери приятное пожелание!",
-            kb(*buttons),
-        )
+                save("daily_backup", today())
 
-        return
+            sql("""
+                DELETE FROM ot_states
+                WHERE updated<?
+            """, (ts() - 3600,))
 
-    if target and kind == "g":
+            free_space = shutil.disk_usage(BASE).free
 
-        if target["id"] == uid:
-
-            await main_menu(message)
-
-            return
-
-        buttons = []
-
-        for key, (title, price) in SHOP.items():
-
-            amount = val(
-                """SELECT quantity FROM inventory
-                   WHERE uid=? AND item=?""",
-                (uid, key),
+            last_warning = int(
+                setting("disk_warning", "0")
             )
 
-            if amount:
-
-                buttons.append(
-                    [
-                        btn(
-                            f"{title} × {amount}",
-                            f"sendgift:{target['id']}:{key}",
-                        )
-                    ]
+            if (
+                free_space < 700 * 1024**2
+                and ts() - last_warning > 21600
+            ):
+                await notify(
+                    OWNER_ID,
+                    "⚠️ На сервере осталось "
+                    "меньше 700 МБ свободного места.",
+                    force=True
                 )
 
-        buttons.append(
-            [btn("💎 Магазин", "shop")]
-        )
+                save("disk_warning", ts())
 
-        buttons.append(
-            [btn("🏠 Главное меню", "home")]
-        )
+            for mapping in (
+                LAST_CLICK,
+                LAST_CARD
+            ):
+                for key, value in list(mapping.items()):
+                    if time.monotonic() - value > 3600:
+                        mapping.pop(key, None)
 
-        await screen(
-            message,
-            f"🎁 Подарок для {esc(target['name'])}",
-            kb(*buttons),
-        )
+        except asyncio.CancelledError:
+            raise
 
-        return
+        except Exception:
+            log.exception("Ошибка автопилота")
 
-    if target and kind == "c":
-
-        await screen(
-            message,
-            "🎉 <b>Приглашение в компанию</b>\n\n"
-            f"👥 {esc(target['title'])}\n\n"
-            "После вступления участники увидят "
-            "твоё имя в списке компании.",
-            kb(
-                [
-                    btn(
-                        "✅ Вступить",
-                        f"join:{target['token']}",
-                    )
-                ],
-                [btn("🏠 Главное меню", "home")],
-            ),
-        )
-
-        return
-
-    await main_menu(message)
+        await asyncio.sleep(60)
 
 
-# =========================================================
-# 13. ОБРАБОТЧИК СООБЩЕНИЙ
-# =========================================================
+# ============================================================
+# ОБРАБОТКА СООБЩЕНИЙ
+# ============================================================
 
 @dp.message()
-async def messages(message: Message):
-
-    if message.chat.type != "private":
-        return
-
-    if not message.from_user:
+async def message_handler(message: Message):
+    if (
+        message.chat.type != "private"
+        or not message.from_user
+    ):
         return
 
     uid = message.from_user.id
 
     text = (message.text or "").strip()
 
+    split = text.split(maxsplit=1)
+
     command = (
-        text.split(maxsplit=1)[0].split("@")[0]
-        if text else ""
+        split[0].split("@")[0].lower()
+        if split else ""
     )
 
-    if command == "/start":
+    payload = split[1] if len(split) > 1 else ""
 
-        parts = text.split(maxsplit=1)
+    owner = None
+    kind = None
 
-        await start_event(
-            message,
-            parts[1] if len(parts) > 1 else "",
+    if command == "/start" and len(payload) > 2:
+        prefix = payload[:2]
+
+        if prefix in {"u_", "m_", "p_", "c_"}:
+            owner = public_user(payload[2:])
+            kind = prefix[0]
+
+    new = register(
+        message.from_user,
+        owner["id"] if owner else None
+    )
+
+    person = user(uid)
+
+    if person["blocked"] and uid != OWNER_ID:
+        await message.answer(
+            "🚫 Доступ к сервису ограничен."
         )
-
-        return
-
-    register(message.from_user)
-
-    if user(uid)["blocked"]:
         return
 
     if command == "/id":
-
         await message.answer(
-            f"🆔 <code>{uid}</code>"
+            f"🆔 Твой Telegram ID:\n<code>{uid}</code>"
         )
-
         return
 
-    if command in ("/menu", "/cancel"):
-
-        await main_menu(message)
-
+    if command == "/admin":
+        if uid == OWNER_ID:
+            await admin_menu(message)
+        else:
+            await message.answer("⛔ Нет доступа.")
         return
 
-    if command == "/admin" and uid == OWNER:
-
-        clear(uid)
-
-        await screen(
-            message,
-            statistics(),
-            admin_keyboard(),
-        )
-
+    if command == "/wallet":
+        if uid == OWNER_ID:
+            await wallet_menu(message)
+        else:
+            await message.answer("⛔ Нет доступа.")
         return
 
-    if command == "/wallet" and uid == OWNER:
-
-        await screen(
-            message,
-            wallet_text(),
-            kb(
-                [btn("🔄 Проверить", "checkwallet")],
-                [btn("👑 Админ-панель", "admin")],
-            ),
-        )
-
+    if command in {"/menu", "/cancel"}:
+        await home(message, uid)
+        await activate(uid)
         return
 
-    current, data = get_state(uid)
-
-    if current == "quiz":
-
-        await message.answer(
-            "Используй кнопки под вопросом "
-            "или нажми /cancel."
-        )
-
+    if command == "/link":
+        await links_menu(message, uid)
         return
 
-    if current == "newcompany":
-
-        name = " ".join(text.split())
-
-        if not 3 <= len(name) <= 50:
-
-            await message.answer(
-                "Название должно содержать 3–50 символов."
-            )
-
-            return
-
-        total = val(
-            "SELECT COUNT(*) FROM companies WHERE owner=?",
-            (uid,),
-        )
-
-        if total >= company_limit(uid):
-
-            clear(uid)
-
-            await screen(
-                message,
-                "Лимит компаний достигнут.",
-                home(),
-            )
-
-            return
-
-        with transaction():
-
-            cid = sql(
-                """INSERT INTO companies
-                   (owner,title,token,created)
-                   VALUES(?,?,?,?)""",
-                (uid, name, token(), ts()),
-            ).lastrowid
-
-            sql(
-                """INSERT INTO company_members
-                   (company,uid,created) VALUES(?,?,?)""",
-                (cid, uid, ts()),
-            )
-
-            if once(uid, "first_company5"):
-
-                crystals(
-                    uid, 50,
-                    "Первая компания",
-                )
-
-            clear(uid)
-
-        await company_card(message, cid)
-
+    if command == "/inbox":
+        await inbox(message, uid)
         return
 
-    if current == "newpoll":
+    if command == "/start":
+        clear_state(uid)
 
-        cid = data["cid"]
-
-        company = row(
-            """SELECT * FROM companies
-               WHERE id=? AND owner=?""",
-            (cid, uid),
-        )
-
-        if not company:
-
-            clear(uid)
-
-            return
-
-        if not 3 <= len(text) <= 250:
-
-            await message.answer(
-                "Вопрос должен содержать 3–250 символов."
-            )
-
-            return
-
-        if val(
-            """SELECT COUNT(*) FROM polls
-               WHERE owner=? AND created>=?""",
-            (uid, day_start()),
-        ) >= 30:
-
-            await screen(
-                message,
-                "Лимит голосований на сегодня исчерпан.",
-                home(),
-            )
-
-            clear(uid)
-
-            return
-
-        pid = sql(
-            """INSERT INTO polls
-               (company,owner,question,created)
-               VALUES(?,?,?,?)""",
-            (cid, uid, text, ts()),
-        ).lastrowid
-
-        clear(uid)
-
-        await poll_card(message, pid)
-
-        return
-
-    if uid == OWNER and current in (
-        "grant", "addcoins", "ban", "unban", "find"
-    ):
-
-        try:
-
-            parts = text.split()
-
-            target = int(parts[0])
-
-            if not 0 < target < 2**63:
-                raise ValueError
-
-            person = user(target)
-
-            if not person:
-
-                await message.answer(
-                    "Пользователь не найден."
-                )
-
+        if owner and owner["id"] != uid:
+            if blocked_between(uid, owner["id"]):
+                await home(message, uid)
                 return
 
-            if current == "grant":
+            record_visit(
+                owner["id"],
+                uid,
+                kind
+            )
 
-                name = parts[1].lower()
-                days = int(parts[2])
-
-                if name not in (
-                    "premium", "vip", "business"
-                ) or not 1 <= days <= 365:
-
-                    raise ValueError
-
-                with transaction():
-
-                    grant(target, name, days)
-
-                    clear(uid)
-
-                result = (
-                    f"✅ Выдан {TIERS[name]} "
-                    f"на {days} дн."
+            if kind == "m":
+                await write_menu(
+                    message, uid, owner["token"]
                 )
+                return
 
-                await notify(
-                    target,
-                    f"🎉 Тебе подарили {TIERS[name]} "
-                    f"на {days} дн.",
-                    home(),
+            if kind == "p":
+                await start_vote(
+                    message, uid, owner["token"]
                 )
+                return
 
-            elif current == "addcoins":
-
-                amount = int(parts[1])
-
-                if not 1 <= amount <= 100000:
-                    raise ValueError
-
-                with transaction():
-
-                    crystals(
-                        target,
-                        amount,
-                        "Бонус администратора",
-                    )
-
-                    clear(uid)
-
-                result = (
-                    f"✅ Начислено {amount} кристаллов."
+            if kind == "c":
+                await compliments_menu(
+                    message, uid, owner["token"]
                 )
+                return
 
-                await notify(
-                    target,
-                    f"🎁 Ты получил {amount} кристаллов!",
-                    home(),
-                )
-
-            elif current == "find":
-
-                result = (
-                    "👤 <b>Пользователь</b>\n\n"
-                    f"ID: <code>{target}</code>\n"
-                    f"Имя: {esc(person['name'])}\n"
-                    f"Кристаллы: {person['crystals']}\n"
-                    f"Опыт: {person['xp']}\n"
-                    f"Друзей: {friends(target)}\n"
-                    f"Статус: {TIERS[tier(target)]}"
-                )
-
-            else:
-
-                if target == OWNER:
-
-                    await message.answer(
-                        "Владелец не может быть заблокирован."
-                    )
-
-                    return
-
-                sql(
-                    "UPDATE users SET blocked=? WHERE id=?",
-                    (int(current == "ban"), target),
-                )
-
-                result = "✅ Статус обновлён."
-
-            clear(uid)
-
-            await screen(
+            await public_profile(
                 message,
-                result,
-                admin_keyboard(),
+                uid,
+                owner["id"]
             )
+            return
 
-        except (ValueError, IndexError, OverflowError):
-
+        if new:
             await message.answer(
-                "Некорректный формат. Попробуй ещё раз."
+                "💜 <b>Добро пожаловать "
+                "в Откровенно!</b>\n\n"
+                "Узнай, что о тебе думают люди.\n\n"
+                "💌 Получай анонимные признания\n"
+                "🪞 Создавай социальный портрет\n"
+                "🌹 Получай комплименты\n"
+                "🚀 Делись ссылкой с друзьями\n\n"
+                "Начать можно бесплатно."
             )
 
+        await home(message, uid)
+        await activate(uid)
         return
 
-    await main_menu(message)
+    state, data = get_state(uid)
+
+    if state == "writing":
+        if not text:
+            await message.answer(
+                "Отправь текстовое сообщение."
+            )
+            return
+
+        await deliver(
+            message,
+            uid,
+            data["receiver"],
+            data["category"],
+            text
+        )
+
+        await activate(uid)
+        return
+
+    if state == "reply":
+        await send_reply(
+            message,
+            uid,
+            data["id"],
+            text
+        )
+        return
+
+    if state == "rename":
+        if (
+            not 2 <= len(text) <= 35
+            or "\n" in text
+            or re.search(
+                r"https?://|www\.|t\.me/|@",
+                text,
+                re.IGNORECASE
+            )
+        ):
+            await message.answer(
+                "Используй имя длиной от 2 до 35 "
+                "символов без ссылок."
+            )
+            return
+
+        sql("""
+            UPDATE ot_users
+            SET name=?
+            WHERE id=?
+        """, (text, uid))
+
+        clear_state(uid)
+
+        await profile(message, uid)
+        return
+
+    await home(message, uid)
 
 
-# =========================================================
-# 14. ОБРАБОТЧИК КНОПОК
-# =========================================================
+# ============================================================
+# ОБРАБОТКА КНОПОК
+# ============================================================
 
 @dp.callback_query()
-async def callbacks(c: CallbackQuery):
+async def callback_handler(c: CallbackQuery):
+    if not c.data or not c.message:
+        return
 
-    if not c.message or c.message.chat.type != "private":
-
-        await c.answer()
-
+    if c.message.chat.type != "private":
         return
 
     uid = c.from_user.id
+
+    current = time.monotonic()
+
+    if current - LAST_CLICK.get(uid, 0) < 0.3:
+        await c.answer()
+        return
+
+    LAST_CLICK[uid] = current
 
     register(c.from_user)
 
     person = user(uid)
 
-    if person["blocked"]:
-
+    if person["blocked"] and uid != OWNER_ID:
         await c.answer(
-            "Доступ ограничен",
-            show_alert=True,
+            "Нет доступа",
+            show_alert=True
         )
-
         return
 
-    moment = time.monotonic()
-
-    if moment - LAST_CLICK.get(uid, 0) < 0.3:
-
-        await c.answer()
-
-        return
-
-    LAST_CLICK[uid] = moment
-
-    parts = (c.data or "").split(":")
-
+    parts = c.data.split(":")
     action = parts[0]
 
-    admin_actions = {
-        "admin",
-        "wallet",
-        "checkwallet",
-        "operations",
-        "grant",
-        "addcoins",
-        "find",
-        "ban",
-        "unban",
-        "backup",
-        "server",
-        "design",
-    }
-
-    if action in admin_actions and uid != OWNER:
-
+    if (
+        action == "admin"
+        or action.startswith("adm_")
+    ) and uid != OWNER_ID:
         await c.answer(
-            "Доступ запрещён",
-            show_alert=True,
+            "Нет доступа",
+            show_alert=True
         )
-
         return
 
-    try:
-
-        await c.answer()
-
-    except TelegramAPIError:
-
-        pass
+    await c.answer()
 
     try:
-
-        if action != "answer":
-
-            clear(uid)
-
         if action == "home":
+            await home(c, uid)
 
-            await main_menu(c)
+        elif action == "publish":
+            await publish_menu(c, uid)
+
+        elif action == "publish_yes":
+            await publish_yes(c, uid)
+
+        elif action == "links":
+            await links_menu(c, uid)
+
+        elif action == "share":
+            await share_menu(c, uid, parts[1])
+
+        elif action == "complink":
+            await share_menu(c, uid, "c")
 
         elif action == "profile":
+            await profile(c, uid)
+
+        elif action == "stats":
+            await stats_menu(c, uid)
+
+        elif action == "rewards":
+            await rewards_menu(c, uid)
+
+        elif action == "settings":
+            await settings_menu(c, uid)
+
+        elif action == "rename":
+            set_state(uid, "rename")
 
             await screen(
                 c,
-                "👤 <b>Мой профиль</b>\n\n"
-                f"💜 {esc(person['name'])}\n"
-                f"🆔 <code>{uid}</code>\n"
-                f"👑 {TIERS[tier(uid)]}\n"
-                f"💎 Кристаллы: {person['crystals']}\n"
-                f"⭐ Опыт: {person['xp']}\n"
-                f"🔥 Серия: {person['streak']} дней\n"
-                f"👥 Друзей: {friends(uid)}\n"
-                f"📅 Регистрация: {fmt_date(person['created'])}",
-                home(),
+                "✏️ <b>Имя страницы</b>\n\n"
+                "Отправь новое отображаемое имя.\n"
+                "От 2 до 35 символов.",
+                kb(back("settings"))
             )
 
-        elif action == "daily":
+        elif action == "toggle":
+            field = parts[1]
 
-            if person["last_daily"] == today():
-
-                await screen(
-                    c,
-                    "🌙 Сегодня подарок уже получен.",
-                    home(),
+            if field in {
+                "notifications",
+                "messages_enabled",
+                "votes_enabled"
+            }:
+                sql(
+                    f"UPDATE ot_users "
+                    f"SET {field}=1-{field} "
+                    "WHERE id=?",
+                    (uid,)
                 )
 
-                return
-
-            yesterday = (
-                now().date() - timedelta(days=1)
-            ).isoformat()
-
-            streak = (
-                person["streak"] + 1
-                if person["last_daily"] == yesterday
-                else 1
-            )
-
-            amount = DAILY_REWARDS[
-                (streak - 1) % 7
-            ]
-
-            with transaction():
-
-                if once(uid, f"daily5:{today()}"):
-
-                    sql(
-                        """UPDATE users
-                           SET streak=?,last_daily=?
-                           WHERE id=?""",
-                        (streak, today(), uid),
-                    )
-
-                    crystals(
-                        uid,
-                        amount,
-                        "Ежедневный подарок",
-                    )
-
-                    xp(uid, 10)
-
-            activity(uid, "daily")
-
-            await screen(
-                c,
-                "🎉 <b>Ежедневный подарок!</b>\n\n"
-                f"💎 +{amount} кристаллов\n"
-                f"🔥 Серия: {streak} дней\n\n"
-                "Возвращайся завтра!",
-                home(),
-            )
-
-            await media(uid, "confetti", True)
-
-        elif action == "tasks":
-
-            completed = {
-                item["kind"]
-                for item in rows(
-                    """SELECT kind FROM activity
-                       WHERE uid=? AND day=?""",
-                    (uid, today()),
-                )
-            }
-
-            text = "🔥 <b>Ежедневные задания</b>\n\n"
-
-            count = 0
-
-            for key, (title, amount) in TASKS.items():
-
-                done = key in completed
-
-                if done:
-                    count += 1
-
-                icon = "✅" if done else "⬜"
-
-                text += (
-                    f"{icon} {title} — 💎 {amount}\n\n"
-                )
-
-            text += (
-                f"Выполнено: {count}/{len(TASKS)}\n\n"
-                "🎁 За все задания: ещё 50 кристаллов!"
-            )
-
-            await screen(c, text, home())
-
-        elif action == "tree":
-
-            count = friends(uid)
-
-            current = tree(uid)
-
-            await screen(
-                c,
-                "🌳 <b>Дерево дружбы</b>\n\n"
-                f"Уровень: {current[1]}\n"
-                f"👥 Активных друзей: {count}\n"
-                f"💎 Награда: {current[2]} в день\n\n"
-                "Приглашай активных друзей, "
-                "чтобы развивать своё дерево!",
-                kb(
-                    [btn("💎 Собрать кристаллы", "harvest")],
-                    [btn("🚀 Пригласить друзей", "invite")],
-                    [btn("🏠 Главное меню", "home")],
-                ),
-            )
-
-        elif action == "harvest":
-
-            amount = tree(uid)[2]
-
-            with transaction():
-
-                received = once(
-                    uid, f"tree5:{today()}"
-                )
-
-                if received:
-
-                    crystals(
-                        uid,
-                        amount,
-                        "Дерево дружбы",
-                    )
-
-            if received:
-
-                await screen(
-                    c,
-                    f"🌳 Собрано {amount} кристаллов!",
-                    home(),
-                )
-
-                await media(uid, "tree")
-
-            else:
-
-                await screen(
-                    c,
-                    "🌙 Урожай уже собран. Загляни завтра!",
-                    home(),
-                )
-
-        elif action == "invite":
-
-            url = deep("r_" + person["token"])
-
-            count = friends(uid)
-
-            pending = val(
-                """SELECT COUNT(*) FROM users
-                   WHERE referrer=? AND activated=0""",
-                (uid,),
-            )
-
-            await screen(
-                c,
-                "🚀 <b>Приглашай друзей!</b>\n\n"
-                f"👥 Активных друзей: {count}\n"
-                f"⏳ Ожидают активации: {pending}\n\n"
-                f"💎 За друга: {REF_CRYSTALS} кристаллов\n"
-                f"⭐ За друга: {REF_XP} опыта\n\n"
-                "Друг должен выполнить два разных "
-                "игровых действия и вернуться в другой день.\n\n"
-                f"<code>{esc(url)}</code>",
-                kb(
-                    [
-                        share(
-                            f"🎁 Присоединяйся к ДаримВместе! "
-                            f"Получи {INVITED_CRYSTALS} "
-                            "стартовых кристаллов!",
-                            url,
-                        )
-                    ],
-                    [btn("👑 Все награды", "club")],
-                    [btn("🏠 Главное меню", "home")],
-                ),
-            )
-
-        elif action == "club":
-
-            count = friends(uid)
-
-            text = (
-                "👑 <b>Клуб амбассадоров</b>\n\n"
-                f"👥 Активных друзей: {count}\n\n"
-            )
-
-            for required, (name, days) in REF_BONUSES.items():
-
-                mark = (
-                    "✅" if count >= required else "🔒"
-                )
-
-                text += (
-                    f"{mark} {required} друзей — "
-                    f"{TIERS[name]} {days} дн.\n"
-                )
-
-            text += (
-                "\nКаждая ступень выдаётся один раз. "
-                "Это бонусные игровые тарифы."
-            )
-
-            await screen(
-                c,
-                text,
-                kb(
-                    [btn("🚀 Пригласить", "invite")],
-                    [btn("🏠 Главное меню", "home")],
-                ),
-            )
-
-        elif action == "rating":
-
-            leaders = rows(
-                """SELECT name,xp FROM users
-                   WHERE blocked=0 AND xp>0
-                   ORDER BY xp DESC,id LIMIT 15"""
-            )
-
-            text = "🏆 <b>Рейтинг по опыту</b>\n\n"
-
-            for i, item in enumerate(leaders, 1):
-
-                mark = {
-                    1: "🥇",
-                    2: "🥈",
-                    3: "🥉",
-                }.get(i, f"{i}.")
-
-                text += (
-                    f"{mark} {esc(item['name'][:25])} "
-                    f"— {item['xp']} XP\n"
-                )
-
-            if not leaders:
-                text += "Пока нет результатов."
-
-            await screen(c, text, home())
-
-        elif action == "shop":
-
-            buttons = []
-
-            for key, (title, price) in SHOP.items():
-
-                buttons.append(
-                    [
-                        btn(
-                            f"{title} — 💎 {price}",
-                            f"buy:{key}",
-                        )
-                    ]
-                )
-
-            buttons.append(
-                [btn("🏠 Главное меню", "home")]
-            )
-
-            await screen(
-                c,
-                "💎 <b>Магазин наград</b>\n\n"
-                f"Баланс: {person['crystals']} кристаллов.\n\n"
-                "Внутренняя игровая валюта не имеет "
-                "денежного эквивалента.",
-                kb(*buttons),
-            )
-
-        elif action == "buy":
-
-            key = parts[1]
-
-            if key not in SHOP:
-                return
-
-            title, price = SHOP[key]
-
-            with transaction():
-
-                success = crystals(
-                    uid,
-                    -price,
-                    f"Подарок: {title}",
-                )
-
-                if success:
-
-                    sql(
-                        """INSERT INTO inventory
-                           (uid,item,quantity)
-                           VALUES(?,?,1)
-                           ON CONFLICT(uid,item)
-                           DO UPDATE SET quantity=quantity+1""",
-                        (uid, key),
-                    )
-
-            await screen(
-                c,
-                (
-                    f"🎉 Получено: {title}"
-                    if success
-                    else "Недостаточно кристаллов."
-                ),
-                kb(
-                    [btn("🎁 Мои подарки", "gifts")],
-                    [btn("💎 Магазин", "shop")],
-                    [btn("🏠 Главное меню", "home")],
-                ),
-            )
-
-        elif action == "gifts":
-
-            items = rows(
-                """SELECT * FROM inventory
-                   WHERE uid=? AND quantity>0""",
-                (uid,),
-            )
-
-            text = "🎁 <b>Мои подарки</b>\n\n"
-
-            for item in items:
-
-                if item["item"] in SHOP:
-
-                    text += (
-                        f"{SHOP[item['item']][0]} "
-                        f"× {item['quantity']}\n"
-                    )
-
-            if not items:
-                text += "Инвентарь пока пуст.\n"
-
-            received = val(
-                """SELECT COUNT(*) FROM virtual_gifts
-                   WHERE receiver=?""",
-                (uid,),
-            )
-
-            text += (
-                f"\n💝 Получено от друзей: {received}\n\n"
-                "Поделись ссылкой для получения подарков."
-            )
-
-            url = deep("g_" + person["token"])
-
-            await screen(
-                c,
-                text,
-                kb(
-                    [share("🎁 Подари мне сюрприз!", url)],
-                    [btn("💎 Магазин", "shop")],
-                    [btn("🏠 Главное меню", "home")],
-                ),
-            )
-
-        elif action == "sendgift":
-
-            target = int(parts[1])
-            key = parts[2]
-
-            if (
-                target == uid
-                or key not in SHOP
-                or not user(target)
-                or user(target)["blocked"]
-            ):
-
-                return
-
-            with transaction():
-
-                result = sql(
-                    """UPDATE inventory
-                       SET quantity=quantity-1
-                       WHERE uid=? AND item=?
-                       AND quantity>0""",
-                    (uid, key),
-                )
-
-                if result.rowcount:
-
-                    sql(
-                        """INSERT INTO virtual_gifts
-                           (sender,receiver,item,created)
-                           VALUES(?,?,?,?)""",
-                        (uid, target, key, ts()),
-                    )
-
-            if result.rowcount:
-
-                await notify(
-                    target,
-                    "🎁 <b>Тебе отправили подарок!</b>\n\n"
-                    f"{SHOP[key][0]}\n"
-                    f"От: {esc(person['name'])}",
-                    home(),
-                )
-
-                await screen(
-                    c,
-                    "✅ Подарок отправлен!",
-                    home(),
-                )
-
-            else:
-
-                await screen(
-                    c,
-                    "Этого подарка нет в инвентаре.",
-                    home(),
-                )
-
-        elif action == "companies":
-
-            await companies_menu(c)
-
-        elif action == "newcompany":
-
-            state(uid, "newcompany")
-
-            await screen(
-                c,
-                "👥 Придумай название компании.\n\n"
-                "От 3 до 50 символов.",
-                home(),
-            )
-
-        elif action == "company":
-
-            await company_card(c, int(parts[1]))
-
-        elif action == "join":
-
-            item = row(
-                "SELECT * FROM companies WHERE token=?",
-                (parts[1],),
-            )
-
-            if not item:
-
-                await screen(
-                    c,
-                    "Ссылка устарела.",
-                    home(),
-                )
-
-                return
-
-            cid = item["id"]
-
-            count = val(
-                """SELECT COUNT(*) FROM company_members
-                   WHERE company=?""",
-                (cid,),
-            )
-
-            if (
-                count >= member_limit(item["owner"])
-                and not company_member(cid, uid)
-            ):
-
-                await screen(
-                    c,
-                    "В компании нет свободных мест.",
-                    home(),
-                )
-
-                return
-
-            sql(
-                """INSERT OR IGNORE INTO company_members
-                   (company,uid,created)
-                   VALUES(?,?,?)""",
-                (cid, uid, ts()),
-            )
-
-            await company_card(c, cid)
-
-        elif action == "leave":
-
-            cid = int(parts[1])
-
-            sql(
-                """DELETE FROM company_members
-                   WHERE company=? AND uid=?
-                   AND EXISTS(
-                       SELECT 1 FROM companies
-                       WHERE id=? AND owner!=?
-                   )""",
-                (cid, uid, cid, uid),
-            )
-
-            await companies_menu(c)
+                await settings_menu(c, uid)
+
+        elif action == "unpublish":
+            sql("""
+                UPDATE ot_users
+                SET published=0
+                WHERE id=?
+            """, (uid,))
+
+            await settings_menu(c, uid)
 
         elif action == "rotate":
-
-            cid = int(parts[1])
-
-            sql(
-                """UPDATE companies SET token=?
-                   WHERE id=? AND owner=?""",
-                (token(), cid, uid),
-            )
-
-            await company_card(c, cid)
-
-        elif action == "members":
-
-            cid = int(parts[1])
-
-            if not company_member(cid, uid):
-                return
-
-            members = rows(
-                """SELECT u.name FROM users u
-                   JOIN company_members m ON u.id=m.uid
-                   WHERE m.company=?
-                   LIMIT 40""",
-                (cid,),
-            )
-
-            text = "👥 <b>Участники</b>\n\n"
-
-            for i, member in enumerate(members, 1):
-
-                text += (
-                    f"{i}. {esc(member['name'][:40])}\n"
-                )
-
             await screen(
                 c,
-                text,
+                "🔄 <b>Заменить ссылку?</b>\n\n"
+                "Все ранее опубликованные ссылки "
+                "перестанут работать.",
                 kb(
-                    [btn("⬅️ Назад", f"company:{cid}")]
-                ),
-            )
-
-        elif action == "polls":
-
-            cid = int(parts[1])
-
-            if not company_member(cid, uid):
-                return
-
-            polls = rows(
-                """SELECT * FROM polls
-                   WHERE company=?
-                   ORDER BY id DESC LIMIT 15""",
-                (cid,),
-            )
-
-            buttons = [
-
-                [
-                    btn(
-                        item["question"][:36],
-                        f"poll:{item['id']}",
-                    )
-                ]
-
-                for item in polls
-            ]
-
-            buttons.append(
-                [btn("⬅️ Компания", f"company:{cid}")]
-            )
-
-            await screen(
-                c,
-                "📊 <b>Голосования компании</b>",
-                kb(*buttons),
-            )
-
-        elif action == "newpoll":
-
-            cid = int(parts[1])
-
-            if not row(
-                """SELECT 1 FROM companies
-                   WHERE id=? AND owner=?""",
-                (cid, uid),
-            ):
-                return
-
-            state(uid, "newpoll", {"cid": cid})
-
-            await screen(
-                c,
-                "📊 Напиши вопрос для голосования.\n\n"
-                "Варианты ответа: Да / Нет.",
-                home(),
-            )
-
-        elif action == "poll":
-
-            await poll_card(c, int(parts[1]))
-
-        elif action == "vote":
-
-            pid = int(parts[1])
-            answer = int(parts[2])
-
-            item = row(
-                """SELECT * FROM polls
-                   WHERE id=? AND closed=0""",
-                (pid,),
-            )
-
-            if (
-                not item
-                or answer not in (0, 1)
-                or not company_member(item["company"], uid)
-            ):
-                return
-
-            sql(
-                """INSERT INTO votes(poll,uid,answer)
-                   VALUES(?,?,?)
-                   ON CONFLICT(poll,uid)
-                   DO UPDATE SET answer=excluded.answer""",
-                (pid, uid, answer),
-            )
-
-            await poll_card(c, pid)
-
-        elif action == "endpoll":
-
-            pid = int(parts[1])
-
-            sql(
-                """UPDATE polls SET closed=1
-                   WHERE id=? AND owner=?""",
-                (pid, uid),
-            )
-
-            await poll_card(c, pid)
-
-        elif action == "games":
-
-            await screen(
-                c,
-                "🎮 <b>Игры для друзей</b>\n\n"
-                "Выбирай игровой режим!",
-                kb(
-                    [btn("🤔 Правда", "game:truth")],
-                    [btn("🎭 Действие", "game:action")],
-                    [btn("😂 Кто из нас?", "game:who")],
-                    [btn("🏠 Главное меню", "home")],
-                ),
-            )
-
-        elif action == "game":
-
-            kind = parts[1]
-
-            if kind not in GAMES:
-                return
-
-            activity(uid, "game")
-
-            task = secrets.choice(GAMES[kind])
-
-            await screen(
-                c,
-                f"🎲 <b>Задание</b>\n\n{esc(task)}",
-                kb(
-                    [btn("🔄 Следующее", f"game:{kind}")],
-                    [btn("🎮 Другие игры", "games")],
-                    [btn("🏠 Главное меню", "home")],
-                ),
-            )
-
-        elif action == "quiz":
-
-            await start_quiz(c, parts[1])
-
-        elif action == "answer":
-
-            current, data = get_state(uid)
-
-            if current != "quiz":
-                return
-
-            index = int(parts[2])
-            answer = int(parts[3])
-
-            if (
-                parts[1] != data["session"]
-                or len(data["answers"]) != index
-                or not 0 <= answer < 4
-            ):
-                return
-
-            data["answers"].append(answer)
-
-            if len(data["answers"]) == 10:
-
-                await finish_quiz(c, data)
-
-            else:
-
-                state(uid, "quiz", data)
-
-                await question(c, data)
-
-        elif action == "top":
-
-            qid = int(parts[1])
-
-            quiz = row(
-                """SELECT * FROM quizzes
-                   WHERE id=? AND owner=?""",
-                (qid, uid),
-            )
-
-            if not quiz:
-                return
-
-            results = rows(
-                """SELECT u.name,r.score
-                   FROM results r
-                   JOIN users u ON r.uid=u.id
-                   WHERE r.quiz=?
-                   ORDER BY r.score DESC
-                   LIMIT 15""",
-                (qid,),
-            )
-
-            text = "🏆 <b>Результаты друзей</b>\n\n"
-
-            for i, result in enumerate(results, 1):
-
-                text += (
-                    f"{i}. {esc(result['name'][:35])} "
-                    f"— {result['score']}%\n"
-                )
-
-            if not results:
-                text += "Пока нет результатов."
-
-            await screen(
-                c,
-                text,
-                kb(
-                    [
-                        share(
-                            "🎯 Пройди мой тест!",
-                            deep("q_" + quiz["token"]),
-                        )
-                    ],
-                    [btn("🏠 Главное меню", "home")],
-                ),
-            )
-
-        elif action == "anonymous":
-
-            url = deep("a_" + person["token"])
-
-            await screen(
-                c,
-                "💌 <b>Тайные послания</b>\n\n"
-                "Отправь друзьям персональную ссылку.\n\n"
-                f"<code>{esc(url)}</code>\n\n"
-                "Имя отправителя не показывается получателю. "
-                "Бот сохраняет ID для ограничения спама.",
-                kb(
-                    [share("💌 Отправь мне пожелание!", url)],
-                    [btn("📬 Входящие", "inbox")],
-                    [btn("🏠 Главное меню", "home")],
-                ),
-            )
-
-        elif action == "wish":
-
-            target = int(parts[1])
-            index = int(parts[2])
-
-            receiver = user(target)
-
-            if (
-                not receiver
-                or receiver["blocked"]
-                or not receiver["anonymous_enabled"]
-                or target == uid
-                or not 0 <= index < len(MESSAGES)
-            ):
-
-                return
-
-            count = val(
-                """SELECT COUNT(*) FROM wishes
-                   WHERE sender=? AND day=?""",
-                (uid, today()),
-            )
-
-            limit = 5 if tier(uid) == "free" else 25
-
-            if count >= limit:
-
-                await screen(
-                    c,
-                    "Лимит пожеланий на сегодня исчерпан.",
-                    home(),
-                )
-
-                return
-
-            result = sql(
-                """INSERT OR IGNORE INTO wishes
-                   (sender,receiver,kind,day,created)
-                   VALUES(?,?,?,?,?)""",
-                (uid, target, index, today(), ts()),
-            )
-
-            if not result.rowcount:
-
-                await screen(
-                    c,
-                    "Сегодня ты уже отправлял "
-                    "этому человеку пожелание.",
-                    home(),
-                )
-
-                return
-
-            activity(uid, "wish")
-
-            sent = await notify(
-                target,
-                "💌 <b>Новое пожелание!</b>\n\n"
-                + MESSAGES[index],
-                home(),
-            )
-
-            if sent:
-
-                await media(target, "letter")
-
-            await screen(
-                c,
-                "💜 Пожелание сохранено!",
-                home(),
-            )
-
-        elif action == "inbox":
-
-            items = rows(
-                """SELECT kind FROM wishes
-                   WHERE receiver=?
-                   ORDER BY id DESC LIMIT 15""",
-                (uid,),
-            )
-
-            text = "📬 <b>Входящие пожелания</b>\n\n"
-
-            for item in items:
-
-                if 0 <= item["kind"] < len(MESSAGES):
-
-                    text += MESSAGES[item["kind"]] + "\n\n"
-
-            if not items:
-                text += "Пока пожеланий нет."
-
-            await screen(c, text, home())
-
-        elif action in ("settings", "toggle"):
-
-            fields = {
-                "notifications": "🔔 Уведомления",
-                "stickers": "🎁 Стикеры",
-                "animations": "✨ Анимации",
-                "anonymous_enabled": "💌 Пожелания",
-            }
-
-            if action == "toggle":
-
-                field = parts[1]
-
-                if field not in fields:
-                    return
-
-                sql(
-                    f"""UPDATE users
-                        SET {field}=1-{field}
-                        WHERE id=?""",
-                    (uid,),
-                )
-
-            current_user = user(uid)
-
-            buttons = []
-
-            for field, name in fields.items():
-
-                mark = (
-                    "✅"
-                    if current_user[field]
-                    else "❌"
-                )
-
-                buttons.append(
                     [
                         btn(
-                            f"{name}: {mark}",
-                            f"toggle:{field}",
+                            "✅ Заменить ссылку",
+                            "rotate_yes"
                         )
-                    ]
+                    ],
+                    back("settings")
+                )
+            )
+
+        elif action == "rotate_yes":
+            sql("""
+                UPDATE ot_users
+                SET token=?
+                WHERE id=?
+            """, (make_token(), uid))
+
+            await links_menu(c, uid)
+
+        elif action == "write":
+            await write_menu(c, uid, parts[1])
+
+        elif action == "category":
+            await choose_category(
+                c, uid, parts[1], parts[2]
+            )
+
+        elif action == "comp":
+            await compliments_menu(
+                c, uid, parts[1]
+            )
+
+        elif action == "sendcomp":
+            receiver = public_user(parts[1])
+
+            index = int(parts[2])
+
+            if receiver and 0 <= index < len(COMPLIMENTS):
+                await deliver(
+                    c,
+                    uid,
+                    receiver["id"],
+                    "compliment",
+                    COMPLIMENTS[index]
                 )
 
-            buttons.append(
-                [btn("🏠 Главное меню", "home")]
+        elif action == "inbox":
+            await inbox(c, uid, int(parts[1]))
+
+        elif action == "read":
+            await read_message(
+                c, uid, int(parts[1])
             )
 
-            await screen(
-                c,
-                "⚙️ <b>Настройки</b>",
-                kb(*buttons),
+        elif action == "reply":
+            await reply_start(
+                c, uid, int(parts[1])
             )
 
-        elif action == "help":
-
-            buttons = []
-
-            if re.fullmatch(
-                r"[A-Za-z0-9_]{5,32}",
-                SUPPORT,
-            ):
-
-                buttons.append(
-                    [
-                        link_btn(
-                            "💬 Написать в поддержку",
-                            f"https://t.me/{SUPPORT}",
-                        )
-                    ]
-                )
-
-            buttons.append(
-                [btn("🏠 Главное меню", "home")]
+        elif action in {
+            "report", "block", "delete"
+        }:
+            await message_action(
+                c, uid, action, int(parts[1])
             )
 
-            await screen(
-                c,
-                "💜 <b>ДаримВместе</b>\n\n"
-                "Создавай компании, играй с друзьями, "
-                "собирай кристаллы и получай подарки!\n\n"
-                "/start — запуск\n"
-                "/menu — главное меню\n"
-                "/cancel — отмена\n"
-                "/id — твой ID\n\n"
-                "Кристаллы не являются деньгами.\n\n"
-                "Бот хранит имя, ID, результаты игр "
-                "и введённые данные. Игровые имена "
-                "могут отображаться в рейтингах. "
-                "По вопросам удаления данных обратись "
-                "в поддержку.",
-                kb(*buttons),
+        elif action == "vote":
+            await start_vote(c, uid, parts[1])
+
+        elif action == "quality":
+            await select_quality(
+                c, uid, parts[1], parts[2]
             )
+
+        elif action == "voteconfirm":
+            await confirm_vote(
+                c, uid, parts[1]
+            )
+
+        elif action == "portrait":
+            await portrait(c, uid)
+
+        elif action == "card":
+            await send_card(c, uid)
 
         elif action == "admin":
+            await admin_menu(c)
 
-            await screen(
-                c,
-                statistics(),
-                admin_keyboard(),
+        elif action == "adm_wallet":
+            await wallet_menu(c)
+
+        elif action == "adm_wallet_check":
+            if ts() - WALLET["checked"] >= 30:
+                await check_wallet()
+
+            await wallet_menu(c)
+
+        elif action == "adm_reports":
+            await admin_reports(c)
+
+        elif action == "adm_refs":
+            await admin_referrals(c)
+
+        elif action == "adm_ban":
+            await resolve_report(
+                c, int(parts[1]), True
             )
 
-        elif action in ("wallet", "checkwallet"):
-
-            if action == "checkwallet":
-
-                if ts() - YM_LAST_CHECK >= 30:
-
-                    await screen(
-                        c,
-                        "🔄 Проверяю подключение ЮMoney...",
-                    )
-
-                    await check_wallet()
-
-            await screen(
-                c,
-                wallet_text(),
-                kb(
-                    [btn("🔄 Проверить подключение", "checkwallet")],
-                    [btn("📥 История операций", "operations")],
-                    [btn("👑 Админ-панель", "admin")],
-                ),
+        elif action == "adm_close":
+            await resolve_report(
+                c, int(parts[1]), False
             )
 
-        elif action == "operations":
-
-            items = rows(
-                """SELECT * FROM wallet_operations
-                   WHERE wallet=?
-                   ORDER BY operation_date DESC LIMIT 15""",
-                (YM_WALLET,),
-            )
-
-            text = "💳 <b>Последние поступления</b>\n\n"
-
-            for item in items:
-
-                text += (
-                    f"💰 {esc(item['amount'])} ₽\n"
-                    f"📅 {esc(item['operation_date'])}\n\n"
-                )
-
-            if not items:
-                text += "Нет сохранённых операций."
-
-            await screen(
-                c,
-                text,
-                kb(
-                    [btn("💳 ЮMoney", "wallet")],
-                    [btn("👑 Админ-панель", "admin")],
-                ),
-            )
-
-        elif action in (
-            "grant",
-            "addcoins",
-            "find",
-            "ban",
-            "unban",
-        ):
-
-            state(uid, action)
-
-            text = "Введите ID пользователя."
-
-            if action == "grant":
-
-                text = (
-                    "Введите ID, тариф и количество дней.\n\n"
-                    "<code>123456789 premium 30</code>\n"
-                    "<code>123456789 vip 30</code>\n"
-                    "<code>123456789 business 30</code>"
-                )
-
-            elif action == "addcoins":
-
-                text = (
-                    "Введите ID и количество кристаллов.\n\n"
-                    "<code>123456789 1000</code>"
-                )
-
-            await screen(c, text, home())
-
-        elif action == "server":
-
+        elif action == "adm_server":
             await screen(
                 c,
                 server_info(),
-                kb(
-                    [btn("🔄 Обновить", "server")],
-                    [btn("👑 Админ-панель", "admin")],
-                ),
+                kb(back("admin"))
             )
 
-        elif action == "backup":
-
-            await screen(
-                c,
-                "💾 Создаю резервную копию...",
-            )
-
-            path = await backup()
-
-            await bot.send_document(
-                OWNER,
-                FSInputFile(path),
-                caption="Резервная копия SQLite",
+        elif action == "adm_backup":
+            path = await asyncio.to_thread(
+                create_backup
             )
 
             await screen(
                 c,
-                "✅ Резервная копия создана.",
-                admin_keyboard(),
+                "💾 <b>Резервная копия создана</b>\n\n"
+                f"<code>{esc(path.name)}</code>",
+                kb(back("admin"))
             )
 
-        elif action == "design":
-
-            await screen(
-                c,
-                "🎨 Проверка оформления\n\n"
-                f"Pillow: {'✅' if PIL_OK else '❌'}\n"
-                f"Файлов: {len(list(ASSETS.iterdir()))}",
-                admin_keyboard(),
-            )
-
-            for name in (
-                "welcome",
-                "love",
-                "tree",
-                "premium",
-            ):
-
-                await media(uid, name)
-
-                await asyncio.sleep(0.8)
-
-            await media(uid, "confetti", True)
+        else:
+            await home(c, uid)
 
         await activate(uid)
 
     except (
         ValueError,
         IndexError,
-        KeyError,
-        OverflowError,
+        KeyError
     ):
+        await home(c, uid)
 
-        await notify(
-            uid,
-            "Эта кнопка устарела. Открой /menu.",
-            force=True,
-        )
-
-    except Exception as error:
-
-        log.error(
-            "Ошибка обработчика %s: %s",
-            action,
-            type(error).__name__,
-        )
-
-        await notify(
-            uid,
-            "⚠️ Не удалось выполнить действие. "
-            "Попробуй открыть /menu.",
-            force=True,
+    except TelegramAPIError as exc:
+        log.warning(
+            "Ошибка Telegram: %s",
+            type(exc).__name__
         )
 
 
-# =========================================================
-# 15. ВСТРОЕННАЯ ВЕБ-СТРАНИЦА
-# =========================================================
+# ============================================================
+# ВЕБ-СЕРВЕР
+# ============================================================
 
-async def web_index(request):
+CSS = """
+* {
+    box-sizing: border-box;
+}
 
-    page = """
-<!DOCTYPE html>
-<html lang="ru">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport"
-content="width=device-width,initial-scale=1.0">
-<title>ДаримВместе</title>
-<style>
-*{box-sizing:border-box}
-body{
- margin:0;
- font-family:Arial,sans-serif;
- background:linear-gradient(135deg,#301058,#7635cc,#cb5dad);
- color:white;
- min-height:100vh;
+body {
+    margin: 0;
+    min-height: 100vh;
+    background: linear-gradient(
+        145deg, #150c25, #351454, #211035
+    );
+    font-family: Arial, sans-serif;
+    color: white;
 }
-main{
- max-width:960px;
- margin:auto;
- padding:55px 20px;
- text-align:center;
+
+main {
+    max-width: 560px;
+    margin: auto;
+    padding: 35px 18px;
 }
-h1{
- font-size:clamp(30px,7vw,58px);
- margin:10px;
+
+.logo {
+    font-size: 28px;
+    font-weight: 900;
+    text-align: center;
+    margin-bottom: 35px;
 }
-p{
- font-size:18px;
- line-height:1.6;
+
+.card {
+    border: 1px solid #67468b;
+    background: #321b4c;
+    border-radius: 28px;
+    padding: 28px;
+    text-align: center;
+    box-shadow: 0 15px 60px #11061b66;
+    margin-bottom: 20px;
 }
-.hero{
- font-size:95px;
+
+.avatar {
+    font-size: 70px;
+    margin-bottom: 15px;
 }
-.grid{
- display:grid;
- grid-template-columns:repeat(auto-fit,minmax(220px,1fr));
- gap:18px;
- margin-top:35px;
+
+h1 {
+    font-size: 29px;
+    line-height: 1.2;
+    overflow-wrap: anywhere;
 }
-.card{
- padding:24px;
- border-radius:25px;
- background:rgba(255,255,255,.14);
- border:1px solid rgba(255,255,255,.24);
+
+p {
+    color: #d9c9ec;
+    font-size: 17px;
+    line-height: 1.55;
 }
-.icon{font-size:42px}
-a{
- display:inline-block;
- margin:28px 0;
- padding:18px 30px;
- border-radius:18px;
- background:#ffd95b;
- color:#351451;
- text-decoration:none;
- font-weight:bold;
+
+.button {
+    display: block;
+    background: linear-gradient(
+        110deg, #8450f5, #ac51df
+    );
+    padding: 17px;
+    color: white;
+    font-size: 17px;
+    font-weight: bold;
+    border-radius: 17px;
+    margin: 12px 0;
+    text-decoration: none;
+    transition: 0.2s;
 }
-footer{
- opacity:.8;
- margin-top:40px;
+
+.button:hover {
+    transform: translateY(-2px);
 }
-</style>
-</head>
-<body>
-<main>
-<div class="hero">🎁</div>
-<h1>💜 ДаримВместе</h1>
-<p>
-Друзья. Эмоции. Подарки.<br>
-Создавайте незабываемые моменты вместе!
-</p>
-<div class="grid">
-<div class="card">
-<div class="icon">👥</div>
-<h2>Компании</h2>
-Создавайте собственные компании друзей.
-</div>
-<div class="card">
-<div class="icon">🎮</div>
-<h2>Игры</h2>
-Играйте и проверяйте дружбу.
-</div>
-<div class="card">
-<div class="icon">🌳</div>
-<h2>Дерево дружбы</h2>
-Приглашайте друзей и развивайте своё дерево.
-</div>
-<div class="card">
-<div class="icon">💎</div>
-<h2>Награды</h2>
-Получайте игровые подарки и достижения.
-</div>
-</div>
-<a href="https://t.me/__BOT__">Открыть Telegram-бота</a>
-<footer>
-ДаримВместе — социальный развлекательный проект.
-</footer>
-</main>
-</body>
-</html>
+
+.secondary {
+    background: #50316d;
+}
+
+small {
+    color: #b399d1;
+    line-height: 1.5;
+}
+
+footer {
+    text-align: center;
+    padding: 25px 10px;
+    color: #a58dbf;
+    font-size: 13px;
+}
 """
 
-    page = page.replace("__BOT__", esc(USERNAME))
+
+def html_page(title, content, status=200):
+    document = f"""
+    <!doctype html>
+    <html lang="ru">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport"
+    content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex,nofollow">
+    <title>{esc(title)} — Откровенно</title>
+    <style>{CSS}</style>
+    </head>
+    <body>
+
+    <main>
+
+    <div class="logo">
+    💜 Откровенно
+    </div>
+
+    {content}
+
+    <footer>
+    Откровенно · Версия {VERSION}
+    </footer>
+
+    </main>
+
+    </body>
+    </html>
+    """
 
     return web.Response(
-        text=page,
+        text=document,
+        status=status,
         content_type="text/html",
         headers={
+            "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
             "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": (
                 "default-src 'none'; "
                 "style-src 'unsafe-inline'; "
-                "frame-ancestors 'none'"
-            ),
-        },
+                "frame-ancestors 'none'; "
+                "base-uri 'none'"
+            )
+        }
     )
 
 
-async def health(request):
+async def web_home(request):
+    bot_url = f"https://t.me/{USERNAME}"
 
-    return web.json_response(
-        {"status": "ok"}
+    return html_page(
+        "Главная",
+        f"""
+        <div class="card">
+
+        <div class="avatar">💜</div>
+
+        <h1>Узнай, что о тебе думают</h1>
+
+        <p>
+        Создай свою персональную страницу.
+        Получай анонимные признания,
+        комплименты и мнения друзей.
+        </p>
+
+        <a class="button" href="{esc(bot_url)}">
+        Создать страницу бесплатно
+        </a>
+
+        </div>
+
+        <div class="card">
+
+        <h2>💌 Анонимные сообщения</h2>
+
+        <p>
+        Задавай вопросы и получай ответы.
+        Имя отправителя не показывается получателю.
+        </p>
+
+        </div>
+
+        <div class="card">
+
+        <h2>🪞 Социальный портрет</h2>
+
+        <p>
+        Узнай, какие качества чаще всего
+        отмечают в тебе друзья.
+        </p>
+
+        </div>
+        """
     )
+
+
+async def web_profile(request):
+    token = request.match_info["token"]
+
+    person = public_user(token)
+
+    if not person:
+        return html_page(
+            "Недоступно",
+            """
+            <div class="card">
+            <h1>Страница недоступна</h1>
+            <p>Пользователь закрыл или изменил страницу.</p>
+            </div>
+            """,
+            404
+        )
+
+    buttons = ""
+
+    if person["messages_enabled"]:
+        buttons += f"""
+        <a class="button"
+        href="{esc(deep(token, 'm'))}">
+        💌 Написать анонимно
+        </a>
+
+        <a class="button secondary"
+        href="{esc(deep(token, 'c'))}">
+        🌹 Отправить комплимент
+        </a>
+        """
+
+    if person["votes_enabled"]:
+        buttons += f"""
+        <a class="button secondary"
+        href="{esc(deep(token, 'p'))}">
+        🪞 Оставить мнение
+        </a>
+        """
+
+    return html_page(
+        person["name"],
+        f"""
+        <div class="card">
+
+        <div class="avatar">💜</div>
+
+        <h1>{esc(person['name'])}</h1>
+
+        <p>
+        Скажи мне то,
+        что давно хотел сказать.
+        </p>
+
+        {buttons}
+
+        <p>
+        <small>
+        Отправка через Telegram.
+        Получатель не увидит твоё имя.
+        Сервис сохраняет данные отправителя
+        для предотвращения злоупотреблений.
+        </small>
+        </p>
+
+        </div>
+
+        <div class="card">
+
+        <h2>А что думают о тебе?</h2>
+
+        <p>
+        Создай собственную страницу
+        и поделись ссылкой с друзьями.
+        </p>
+
+        <a class="button"
+        href="https://t.me/{esc(USERNAME)}">
+        💜 Создать свою страницу
+        </a>
+
+        </div>
+        """
+    )
+
+
+async def web_health(request):
+    return web.json_response({
+        "status": "ok",
+        "version": VERSION
+    })
 
 
 async def start_web():
-
     app = web.Application(
-        client_max_size=1024*64
+        client_max_size=64 * 1024
     )
 
-    app.router.add_get("/", web_index)
+    app.router.add_get("/", web_home)
 
-    app.router.add_get("/health", health)
+    app.router.add_get(
+        "/u/{token}",
+        web_profile
+    )
+
+    app.router.add_get(
+        "/health",
+        web_health
+    )
 
     runner = web.AppRunner(
         app,
-        access_log=None,
+        access_log=None
     )
 
     await runner.setup()
 
-    try:
+    site = web.TCPSite(
+        runner,
+        "0.0.0.0",
+        WEB_PORT
+    )
 
-        site = web.TCPSite(
-            runner,
-            "0.0.0.0",
-            PORT,
-        )
-
-        await site.start()
-
-    except Exception:
-
-        await runner.cleanup()
-
-        raise
+    await site.start()
 
     log.info(
-        "Веб-страница запущена на порту %s",
-        PORT,
+        "Веб-сервер запущен на порту %s",
+        WEB_PORT
     )
 
     return runner
 
 
-# =========================================================
-# 16. АВТОПИЛОТ
-# =========================================================
+# ============================================================
+# НАСТРОЙКА ОПИСАНИЯ TELEGRAM
+# ============================================================
 
-async def autopilot():
-
-    while True:
-
-        try:
-
-            day = today()
-
-            if (
-                now().hour >= REPORT_HOUR
-                and setting("report5") != day
-                and user(OWNER)
-            ):
-
-                delivered = await notify(
-                    OWNER,
-                    "🌙 <b>Ежедневный отчёт</b>\n\n"
-                    + statistics()
-                    + "\n\n"
-                    + server_info(),
-                    force=True,
-                )
-
-                if delivered:
-
-                    save("report5", day)
-
-            if (
-                now().hour >= BACKUP_HOUR
-                and setting("backup5") != day
-            ):
-
-                await backup()
-
-                save("backup5", day)
-
-                log.info(
-                    "Создана резервная копия"
-                )
-
-            if setting("cleanup5") != day:
-
-                sql(
-                    "DELETE FROM states WHERE updated<?",
-                    (ts()-86400,),
-                )
-
-                cutoff = (
-                    now().date() - timedelta(days=90)
-                ).isoformat()
-
-                sql(
-                    "DELETE FROM activity WHERE day<?",
-                    (cutoff,),
-                )
-
-                sql(
-                    """DELETE FROM rewards
-                       WHERE created<?
-                       AND (
-                           code LIKE 'daily5:%'
-                           OR code LIKE 'tree5:%'
-                           OR code LIKE 'task:%'
-                           OR code LIKE 'alltasks:%'
-                       )""",
-                    (ts()-90*86400,),
-                )
-
-                sql("PRAGMA optimize")
-
-                save("cleanup5", day)
-
-            expired = [
-                key
-                for key, moment in LAST_CLICK.items()
-                if time.monotonic() - moment > 600
-            ]
-
-            for key in expired:
-
-                LAST_CLICK.pop(key, None)
-
-            disk = shutil.disk_usage(BASE)
-
-            last_warning = int(
-                setting("last_disk_warning5", "0")
-            )
-
-            if (
-                disk.free < 700*1024**2
-                and ts()-last_warning > 21600
-            ):
-
-                await notify(
-                    OWNER,
-                    "⚠️ <b>Заканчивается место на диске!</b>\n\n"
-                    f"Осталось: {disk.free/1024**2:.0f} МБ.",
-                    force=True,
-                )
-
-                save(
-                    "last_disk_warning5",
-                    ts(),
-                )
-
-        except Exception as error:
-
-            log.error(
-                "Ошибка автопилота: %s",
-                type(error).__name__,
-            )
-
-        await asyncio.sleep(60)
-
-
-# =========================================================
-# 17. НАСТРОЙКА И ЗАПУСК
-# =========================================================
-
-async def configure():
-
-    await bot.set_my_commands(
-        [
+async def configure_bot():
+    try:
+        await bot.set_my_commands([
             BotCommand(
                 command="start",
-                description="💜 Запустить ДаримВместе",
+                description="💜 Начать"
             ),
             BotCommand(
                 command="menu",
-                description="🏠 Главное меню",
+                description="🏠 Главное меню"
             ),
             BotCommand(
-                command="cancel",
-                description="❌ Отменить действие",
+                command="inbox",
+                description="💌 Входящие сообщения"
+            ),
+            BotCommand(
+                command="link",
+                description="🔗 Моя ссылка"
             ),
             BotCommand(
                 command="id",
-                description="🆔 Мой Telegram ID",
+                description="🆔 Мой Telegram ID"
             ),
-        ]
-    )
+            BotCommand(
+                command="cancel",
+                description="❌ Отменить действие"
+            )
+        ])
 
-    await bot.set_my_short_description(
-        short_description=(
-            "💜 Игры, друзья, подарки, "
-            "тесты и собственные компании!"
+        await bot.set_my_short_description(
+            short_description=(
+                "💜 Узнай, что о тебе думают! "
+                "Анонимные сообщения, мнения и комплименты."
+            )
         )
-    )
 
-    await bot.set_my_description(
-        description=(
-            "💜 Добро пожаловать в ДаримВместе!\n\n"
-            "👥 Создавай компании друзей\n"
-            "🎮 Играй и соревнуйся\n"
-            "💞 Проверяй совместимость\n"
-            "💌 Получай тайные послания\n"
-            "🌳 Развивай дерево дружбы\n"
-            "🎁 Дари виртуальные подарки\n"
-            "💎 Собирай кристаллы\n"
-            "🏆 Получай достижения\n\n"
-            "🌈 Вместе интереснее!\n\n"
-            "👇 Нажимай «Запустить»!"
+        await bot.set_my_description(
+            description=(
+                "💜 Откровенно\n\n"
+                "О тебе думают больше, чем ты знаешь.\n\n"
+                "💌 Получай анонимные признания\n"
+                "❓ Отвечай на вопросы\n"
+                "🪞 Узнай, каким тебя видят друзья\n"
+                "🌹 Получай комплименты\n"
+                "🖼 Создавай карточки для историй\n"
+                "🚀 Делись своей ссылкой\n\n"
+                "Создай персональную страницу бесплатно!\n\n"
+                "👇 Нажимай «Запустить»"
+            )
         )
-    )
 
+    except TelegramAPIError as exc:
+        log.warning(
+            "Ошибка настройки описания: %s",
+            type(exc).__name__
+        )
+
+
+# ============================================================
+# ЗАПУСК
+# ============================================================
 
 async def main():
+    global bot, USERNAME, HTTP
 
-    global USERNAME
+    if not TOKEN:
+        raise RuntimeError(
+            "Не указан BOT_TOKEN"
+        )
+
+    if OWNER_ID <= 0:
+        raise RuntimeError(
+            "Необходимо указать OWNER_ID"
+        )
+
+    if WEB_ENABLED:
+        if (
+            not WEB_URL.startswith("https://")
+            or WEB_URL == "https://example.ru"
+        ):
+            raise RuntimeError(
+                "Укажите реальный HTTPS-адрес WEB_URL"
+            )
+
+    bot = Bot(
+        token=TOKEN,
+        default=DefaultBotProperties(
+            parse_mode=ParseMode.HTML
+        )
+    )
+
+    HTTP = aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(
+            total=30
+        )
+    )
 
     tasks = []
 
     runner = None
 
-    log.info("Запуск ДаримВместе 5.0")
-
     try:
+        info = await bot.get_me()
 
-        me = await bot.get_me()
-
-        USERNAME = me.username
-
-        log.info(
-            "Telegram подключён: @%s",
-            USERNAME,
-        )
-
-        log.info("SQLite подключена")
+        USERNAME = info.username
 
         log.info(
-            "Графика Pillow: %s",
-            "доступна" if PIL_OK else "отключена",
+            "Откровенно %s запускается",
+            VERSION
         )
 
-        try:
+        log.info(
+            "Telegram-бот: @%s",
+            USERNAME
+        )
 
-            await asyncio.to_thread(
-                generate_assets
-            )
+        log.info(
+            "База данных: %s",
+            DB_PATH
+        )
 
-        except Exception as error:
-
-            log.warning(
-                "Ошибка графики: %s",
-                type(error).__name__,
-            )
-
-        if setting(
-            f"configured5:{USERNAME}"
-        ) != "1":
-
-            try:
-
-                await configure()
-
-                save(
-                    f"configured5:{USERNAME}",
-                    "1",
-                )
-
-            except TelegramAPIError:
-
-                log.warning(
-                    "Описание бота не обновлено"
-                )
-
-        if WEB_ENABLED:
-
-            try:
-
-                runner = await start_web()
-
-            except Exception as error:
-
-                log.error(
-                    "Веб-страница недоступна: %s",
-                    type(error).__name__,
-                )
+        await configure_bot()
 
         await bot.delete_webhook(
             drop_pending_updates=False
         )
+
+        if WEB_ENABLED:
+            runner = await start_web()
 
         tasks.append(
             asyncio.create_task(
@@ -5066,64 +4034,50 @@ async def main():
             )
         )
 
-        tasks.append(
-            asyncio.create_task(
-                wallet_loop()
-            )
-        )
-
-        if user(OWNER):
-
-            await notify(
-                OWNER,
-                "💜 <b>ДаримВместе 5.0 запущен!</b>\n\n"
-                "✅ Telegram подключён\n"
-                "✅ SQLite подключена\n"
-                "✅ Автопилот запущен\n"
-                "✅ Реферальная система активна\n\n"
-                "👑 Админ-панель: /admin\n"
-                "💳 Кошелёк: /wallet",
-                force=True,
+        if YM_ENABLED:
+            tasks.append(
+                asyncio.create_task(
+                    wallet_loop()
+                )
             )
 
-        log.info(
-            "ДаримВместе 5.0 готов к работе"
-        )
+        log.info("Бот Откровенно запущен")
 
         await dp.start_polling(
             bot,
-            allowed_updates=dp.resolve_used_update_types(),
-            close_bot_session=False,
+            allowed_updates=(
+                dp.resolve_used_update_types()
+            ),
+            close_bot_session=False
         )
 
     finally:
-
         for task in tasks:
-
             task.cancel()
 
         if tasks:
-
             await asyncio.gather(
                 *tasks,
-                return_exceptions=True,
+                return_exceptions=True
             )
 
         if runner:
-
             await runner.cleanup()
 
-        await bot.session.close()
+        if HTTP:
+            await HTTP.close()
+
+        if bot:
+            await bot.session.close()
 
         db.close()
 
+        log.info("Откровенно остановлен")
+
 
 if __name__ == "__main__":
-
     try:
-
         asyncio.run(main())
 
     except KeyboardInterrupt:
-
-        print("Бот остановлен.")
+        pass
